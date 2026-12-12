@@ -9,6 +9,11 @@ export const env = {
   PORT: Number(process.env.PORT) || 8080,
   PUBLIC_BASE_URL: (clean(process.env.PUBLIC_BASE_URL) || '').replace(/\/+$/, ''),
   MONGO_URI: clean(process.env.MONGODB_ATLAS_URI) || clean(process.env.MONGODB_URI) || '',
+  MARKETPLACE_MONGO_URI:
+    clean(process.env.MARKETPLACE_MONGODB_URI) ||
+    clean(process.env.MONGODB_ATLAS_URI) ||
+    clean(process.env.MONGODB_URI) ||
+    '',
   JWT_SECRET: clean(process.env.JWT_SECRET) || '',
   TOKEN_EX: clean(process.env.TOKEN_EX) || '7d',
   GOOGLE_CLIENT_ID:

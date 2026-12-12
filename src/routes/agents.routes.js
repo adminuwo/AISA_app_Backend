@@ -127,9 +127,12 @@ router.get('/marketplace', async (req, res) => {
 /* GET /api/agents/me */
 router.get('/me', verifyToken, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).populate('agents');
+    const user = await User.findById(req.user.id).select('agents').lean();
     if (!user) return err(res, 404, 'User Not Found');
-    res.json((user.agents || []).filter(Boolean).filter((a) => !a.isDeleted).map(normalizeAgent));
+    const ids = (user.agents || []).filter(Boolean);
+    if (!ids.length) return res.json([]);
+    const agents = await Agent.find({ _id: { $in: ids }, isDeleted: { $ne: true } }).lean();
+    res.json(agents.map(normalizeAgent));
   } catch {
     err(res, 500, 'Server error');
   }

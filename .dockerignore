@@ -1,0 +1,23 @@
+# Dependencies & runtime artifacts
+node_modules
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.log
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Git & IDE
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+# Docs & OS files
+README.md
+.DS_Store
+Thumbs.db

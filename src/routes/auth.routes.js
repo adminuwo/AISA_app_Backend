@@ -1,0 +1,353 @@
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
+import axios from 'axios';
+import { OAuth2Client } from 'google-auth-library';
+import User from '../models/User.js';
+import { env } from '../config/env.js';
+import { verifyToken } from '../middleware/auth.js';
+import { signToken } from '../utils/jwt.js';
+import { generateOTP, normEmail } from '../utils/helpers.js';
+import {
+  buildActiveSessionsList,
+  extractDeviceInfo,
+  markDeviceLoggedOut,
+  recordDeviceAndNotify,
+  touchActiveDevice,
+} from '../utils/deviceTracking.js';
+import {
+  sendPasswordResetSuccessEmail,
+  sendResetPasswordOTPEmail,
+  welcomeEmail,
+} from '../services/email.service.js';
+
+const router = Router();
+const fail = (res, status, error) => res.status(status).json({ error, message: error });
+
+/* ---------- POST /signup ---------- */
+router.post('/signup', async (req, res) => {
+  try {
+    const name = String(req.body.name || '').trim();
+    const email = normEmail(req.body.email);
+    const password = String(req.body.password || '');
+    if (!name || !email || !password) return fail(res, 400, 'Name, email and password are required');
+    if (!/^\S+@\S+\.\S+$/.test(email)) return fail(res, 400, 'Please enter a valid email address');
+    if (password.length < 6) return fail(res, 400, 'Password must be at least 6 characters');
+
+    if (await User.findOne({ email })) return fail(res, 400, 'User Already Exists With This Email');
+
+    const hashed = await bcrypt.hash(password, await bcrypt.genSalt(10));
+    const user = await User.create({ name, email, password: hashed, isVerified: true });
+    await recordDeviceAndNotify(user, req, { isSignup: true });
+    const token = signToken(user);
+    void welcomeEmail(name, email).catch(() => {});
+
+    res.status(201).json({
+      id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      avatar: user.avatar,
+      message: 'Account created successfully',
+      token,
+    });
+  } catch (err) {
+    console.error('[signup]', err);
+    fail(res, 500, 'Server error during signup');
+  }
+});
+
+/* ---------- POST /login ---------- */
+router.post('/login', async (req, res) => {
+  try {
+    const email = normEmail(req.body.email);
+    const password = String(req.body.password || '');
+    if (!email || !password) return fail(res, 400, 'Email and password are required');
+
+    const user = await User.findOne({ email });
+    if (!user) return fail(res, 404, 'No account exists with this email.');
+    if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
+    if (!(await bcrypt.compare(password, user.password))) {
+      return fail(res, 401, 'Incorrect password. Please try again.');
+    }
+
+    const token = signToken(user);
+    user.lastLogin = new Date();
+    await recordDeviceAndNotify(user, req); // saves lastLogin too
+
+    res.status(200).json({
+      id: user._id,
+      name: user.name,
+      email: user.email,
+      message: 'LogIn Successfully',
+      token,
+      role: user.role,
+      avatar: user.avatar,
+      personalizations: user.personalizations,
+    });
+  } catch (err) {
+    console.error('[login]', err);
+    fail(res, 500, 'Server error during login');
+  }
+});
+
+/* ---------- POST /google ---------- */
+router.post('/google', async (req, res) => {
+  try {
+    const idToken = req.body.token || req.body.id_token || req.body.idToken;
+    const accessToken = req.body.access_token;
+    let email;
+    let name;
+    let picture;
+
+    if (idToken) {
+      try {
+        const audience = [env.GOOGLE_CLIENT_ID, env.GOOGLE_ANDROID_CLIENT_ID, env.GOOGLE_IOS_CLIENT_ID].filter(Boolean);
+        const ticket = await new OAuth2Client(env.GOOGLE_CLIENT_ID).verifyIdToken({ idToken, audience });
+        const p = ticket.getPayload();
+        email = p?.email;
+        name = p?.name;
+        picture = p?.picture;
+      } catch (e) {
+        if (!accessToken) throw e;
+      }
+    }
+    if (!email && accessToken) {
+      const { data } = await axios.get('https://www.googleapis.com/oauth2/v3/userinfo', {
+        params: { access_token: accessToken },
+        timeout: 10000,
+      });
+      email = data.email;
+      name = data.name;
+      picture = data.picture;
+    }
+    if (!email) return fail(res, 400, 'Missing valid Google token or email');
+
+    email = normEmail(email);
+    name = String(name || '').trim() || email.split('@')[0] || 'User';
+
+    let user = await User.findOne({ email });
+    let isNew = false;
+    if (!user) {
+      isNew = true;
+      user = await User.create({
+        name,
+        email,
+        avatar: picture || '/User.jpeg',
+        isVerified: true,
+        password: crypto.randomBytes(16).toString('hex'),
+      });
+    } else {
+      if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
+      if (picture && (!user.avatar || user.avatar === '/User.jpeg')) user.avatar = picture;
+    }
+
+    const token = signToken(user);
+    user.lastLogin = new Date();
+    await recordDeviceAndNotify(user, req, { isSignup: isNew });
+    if (isNew) void welcomeEmail(user.name, user.email).catch(() => {});
+
+    res.status(200).json({
+      id: user._id,
+      name: user.name,
+      email: user.email,
+      avatar: user.avatar,
+      message: 'Google Login Successful',
+      token,
+      role: user.role,
+      personalizations: user.personalizations,
+    });
+  } catch (err) {
+    console.error('[google]', err.message);
+    fail(res, 400, 'Google Authentication Failed');
+  }
+});
+
+/* ---------- GET /me ---------- */
+router.get('/me', verifyToken, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return fail(res, 404, 'User not found');
+    await recordDeviceAndNotify(user, req, { onlyIfNewDevice: true });
+    await touchActiveDevice(user, req);
+    res.json(user.toJSON());
+  } catch (err) {
+    console.error('[me]', err);
+    fail(res, 500, 'Server error during session verification');
+  }
+});
+
+/* ---------- POST /logout ---------- */
+router.post('/logout', verifyToken, async (req, res) => {
+  try {
+    const fp = String(req.body?.fingerprint || '').trim() || extractDeviceInfo(req).fingerprint;
+    const user = await User.findById(req.user.id);
+    if (user && fp) await markDeviceLoggedOut(user, fp);
+    res.json({ success: true, message: 'Logged out successfully' });
+  } catch (err) {
+    console.error('[logout]', err);
+    fail(res, 500, 'Failed to log out');
+  }
+});
+
+/* ---------- GET /sessions ---------- */
+router.get('/sessions', verifyToken, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return fail(res, 404, 'User not found');
+    const info = await touchActiveDevice(user, req);
+    res.json({
+      sessions: buildActiveSessionsList(user, info.fingerprint),
+      currentFingerprint: info.fingerprint,
+    });
+  } catch (err) {
+    console.error('[sessions]', err);
+    fail(res, 500, 'Failed to load active sessions');
+  }
+});
+
+/* ---------- DELETE /sessions/:fingerprint ---------- */
+router.delete('/sessions/:fingerprint', verifyToken, async (req, res) => {
+  try {
+    const target = decodeURIComponent(req.params.fingerprint || '').trim();
+    if (!target) return fail(res, 400, 'Device fingerprint is required');
+    const user = await User.findById(req.user.id);
+    if (!user) return fail(res, 404, 'User not found');
+    await markDeviceLoggedOut(user, target);
+    const current = extractDeviceInfo(req).fingerprint;
+    res.json({ success: true, sessions: buildActiveSessionsList(user, current), currentFingerprint: current });
+  } catch (err) {
+    console.error('[revoke]', err);
+    fail(res, 500, 'Failed to revoke device session');
+  }
+});
+
+/* ---------- POST /forgot-password ---------- */
+router.post('/forgot-password', async (req, res) => {
+  const email = normEmail(req.body.email);
+  try {
+    if (!email) return fail(res, 400, 'Email is required');
+    const user = await User.findOne({ email }).select('+resetPasswordOTP +resetPasswordOTPExpires');
+    if (!user) return fail(res, 404, 'No account exists with this email.');
+
+    const otp = generateOTP();
+    user.resetPasswordOTP = otp;
+    user.resetPasswordOTPExpires = new Date(Date.now() + 10 * 60 * 1000);
+    await user.save();
+
+    try {
+      await sendResetPasswordOTPEmail(user.email, user.name, otp);
+    } catch (mailErr) {
+      user.resetPasswordOTP = undefined;
+      user.resetPasswordOTPExpires = undefined;
+      await user.save();
+      return fail(res, 500, 'Email could not be sent');
+    }
+    res.json({ message: 'OTP Sent Successfully to your Email' });
+  } catch (err) {
+    console.error('[forgot]', err);
+    fail(res, 500, 'Server error during forgot password');
+  }
+});
+
+/* ---------- POST /verify-otp (check only) ---------- */
+router.post('/verify-otp', async (req, res) => {
+  try {
+    const user = await User.findOne({
+      email: normEmail(req.body.email),
+      resetPasswordOTP: String(req.body.otp || '').trim(),
+      resetPasswordOTPExpires: { $gt: new Date() },
+    });
+    if (!user) return fail(res, 400, 'Invalid or expired OTP');
+    res.json({ message: 'OTP Verified Successfully' });
+  } catch (err) {
+    fail(res, 500, 'Server error during OTP verification');
+  }
+});
+
+/* ---------- POST /verify-reset-otp ---------- */
+router.post('/verify-reset-otp', async (req, res) => {
+  try {
+    const email = normEmail(req.body.email);
+    const otp = String(req.body.otp || '').trim();
+    const newPassword = String(req.body.newPassword || '');
+    if (!email || !otp) return fail(res, 400, 'Email and OTP are required');
+    if (newPassword.length < 6) return fail(res, 400, 'Password must be at least 6 characters');
+
+    const user = await User.findOne({
+      email,
+      resetPasswordOTP: otp,
+      resetPasswordOTPExpires: { $gt: new Date() },
+    }).select('+resetPasswordOTP +resetPasswordOTPExpires');
+    if (!user) return fail(res, 400, 'Invalid or expired OTP');
+
+    user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
+    user.resetPasswordOTP = undefined;
+    user.resetPasswordOTPExpires = undefined;
+    await user.save();
+    void sendPasswordResetSuccessEmail(user.email, user.name).catch(() => {});
+    res.json({ message: 'Password Reset Successfully' });
+  } catch (err) {
+    console.error('[verify-reset-otp]', err);
+    fail(res, 500, 'Server error during password reset');
+  }
+});
+
+/* ---------- POST /reset-password/:token (legacy link flow) ---------- */
+router.post('/reset-password/:token', async (req, res) => {
+  try {
+    const password = String(req.body.password || req.body.newPassword || '');
+    const confirm = String(req.body.confirmPassword ?? password);
+    const hash = crypto.createHash('sha256').update(req.params.token).digest('hex');
+    const user = await User.findOne({
+      resetPasswordToken: hash,
+      resetPasswordExpires: { $gt: new Date() },
+    }).select('+resetPasswordToken +resetPasswordExpires');
+    if (!user) return fail(res, 400, 'Invalid or expired token');
+    if (password !== confirm) return fail(res, 400, 'Passwords do not match');
+    if (password.length < 6) return fail(res, 400, 'Password must be at least 6 characters');
+
+    user.password = await bcrypt.hash(password, await bcrypt.genSalt(10));
+    user.resetPasswordToken = undefined;
+    user.resetPasswordExpires = undefined;
+    await user.save();
+    void sendPasswordResetSuccessEmail(user.email, user.name).catch(() => {});
+    res.json({ message: 'Password Updated Successfully' });
+  } catch (err) {
+    fail(res, 500, 'Server error during reset password');
+  }
+});
+
+/* ---------- POST /change-password ---------- */
+router.post('/change-password', verifyToken, async (req, res) => {
+  try {
+    const currentPassword = req.body.currentPassword;
+    const newPassword = String(req.body.newPassword || '');
+    if (newPassword.length < 6) return fail(res, 400, 'New password must be at least 6 characters');
+
+    const user = await User.findById(req.user.id);
+    if (!user) return fail(res, 404, 'User not found');
+
+    // Google-created accounts hold a random placeholder password nobody knows; they may set one
+    // without the current password. Everyone else must supply it.
+    if (currentPassword) {
+      if (!(await bcrypt.compare(String(currentPassword), user.password))) {
+        return fail(res, 400, 'Current password is incorrect');
+      }
+    } else if (user.password.length >= 50) {
+      // bcrypt hashes are 60 chars; placeholders are 32 hex chars
+      return fail(res, 400, 'Current password is required');
+    }
+
+    user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
+    await user.save();
+    void sendPasswordResetSuccessEmail(user.email, user.name).catch(() => {});
+    res.json({ message: 'Password changed successfully' });
+  } catch (err) {
+    console.error('[change-password]', err);
+    fail(res, 500, 'Failed to change password');
+  }
+});
+
+export default router;
+

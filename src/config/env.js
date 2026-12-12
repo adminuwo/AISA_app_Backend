@@ -1,0 +1,34 @@
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+const clean = (v) => (typeof v === 'string' ? v.trim() : v);
+
+export const env = {
+  NODE_ENV: process.env.NODE_ENV || 'development',
+  PORT: Number(process.env.PORT) || 8080,
+  PUBLIC_BASE_URL: (clean(process.env.PUBLIC_BASE_URL) || '').replace(/\/+$/, ''),
+  MONGO_URI: clean(process.env.MONGODB_ATLAS_URI) || clean(process.env.MONGODB_URI) || '',
+  JWT_SECRET: clean(process.env.JWT_SECRET) || '',
+  TOKEN_EX: clean(process.env.TOKEN_EX) || '7d',
+  GOOGLE_CLIENT_ID:
+    clean(process.env.GOOGLE_CLIENT_ID) ||
+    '743928421487-11ekdipsot3ai7elrfq6j90t2qiiu37f.apps.googleusercontent.com',
+  GOOGLE_ANDROID_CLIENT_ID: clean(process.env.GOOGLE_ANDROID_CLIENT_ID) || '',
+  GOOGLE_IOS_CLIENT_ID: clean(process.env.GOOGLE_IOS_CLIENT_ID) || '',
+  OPENAI_API_KEY: clean(process.env.OPENAI_API_KEY) || '',
+  OPENAI_MODEL: clean(process.env.OPENAI_MODEL) || 'gpt-4o-mini',
+  OPENAI_TRANSCRIBE_MODEL: clean(process.env.OPENAI_TRANSCRIBE_MODEL) || 'gpt-4o-transcribe',
+  RESEND_API_KEY: clean(process.env.RESEND_API_KEY) || '',
+  EMAIL: clean(process.env.EMAIL) || 'verification@ai-mall.in',
+  EMAIL_PASS_KEY: clean(process.env.EMAIL_PASS_KEY) || '',
+  SUPPORT_EMAIL: clean(process.env.SUPPORT_EMAIL) || 'ai.mall@uwo24.com',
+  FEEDBACK_EMAIL: clean(process.env.FEEDBACK_EMAIL) || '',
+  FRONTEND_URL: clean(process.env.FRONTEND_URL) || 'https://aimall24.com',
+  CLOUDINARY_CLOUD_NAME: clean(process.env.CLOUDINARY_CLOUD_NAME) || '',
+  CLOUDINARY_API_KEY: clean(process.env.CLOUDINARY_API_KEY) || '',
+  CLOUDINARY_API_SECRET: clean(process.env.CLOUDINARY_API_SECRET) || '',
+};
+
+export const isProd = env.NODE_ENV === 'production';
+

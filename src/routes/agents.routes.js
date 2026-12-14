@@ -4,7 +4,7 @@ import User, { sanitizeUserObject, USER_SAFE_SELECT } from '../models/User.js';
 import Transaction from '../models/Transaction.js';
 import Notification from '../models/Notification.js';
 import { verifyToken } from '../middleware/auth.js';
-import { normalizeAgent } from '../services/agent.service.js';
+import { normalizeAgents, normalizeAgentWithSas } from '../services/agent.service.js';
 import { escapeRegex, isValidId } from '../utils/helpers.js';
 
 const router = Router();
@@ -87,7 +87,7 @@ router.get('/', async (req, res, next) => {
     let q = Agent.find(buildAgentFilter({ featured: req.query.featured })).sort(SORT).maxTimeMS(8000);
     if (limit) q = q.limit(limit);
     const agents = await q.lean();
-    res.json(agents.map(normalizeAgent));
+    res.json(await normalizeAgents(agents));
   } catch (e) {
     err(res, 500, 'Failed to load agents', { details: e.message });
   }
@@ -112,7 +112,7 @@ router.get('/marketplace', async (req, res) => {
     ]);
     const hasMore = all ? false : page * limit < total;
     res.json({
-      agents: agents.map(normalizeAgent),
+      agents: await normalizeAgents(agents),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) || 1, hasMore },
       total,
       count: agents.length,
@@ -132,7 +132,7 @@ router.get('/me', verifyToken, async (req, res) => {
     const ids = (user.agents || []).filter(Boolean);
     if (!ids.length) return res.json([]);
     const agents = await Agent.find({ _id: { $in: ids }, isDeleted: { $ne: true } }).lean();
-    res.json(agents.map(normalizeAgent));
+    res.json(await normalizeAgents(agents));
   } catch {
     err(res, 500, 'Server error');
   }
@@ -151,7 +151,7 @@ router.post('/get_my_agents', verifyToken, async (req, res) => {
     const ids = (user.agents || []).map(String);
     const found = await Agent.find({ _id: { $in: ids }, isDeleted: { $ne: true } }).lean();
     const byId = new Map(found.map((a) => [String(a._id), a]));
-    const agents = ids.map((id) => byId.get(id)).filter(Boolean).map(normalizeAgent);
+    const agents = await normalizeAgents(ids.map((id) => byId.get(id)).filter(Boolean));
     res.json({ ...user, agents });
   } catch (e) {
     err(res, 500, 'Failed to fetch user agents', { details: e.message });
@@ -176,7 +176,7 @@ router.post('/buy/:id', verifyToken, async (req, res) => {
 
     const cleanUser = () => sanitizeUserObject(user.toObject());
     if (user.agents.some((a) => String(a) === String(agent._id))) {
-      return res.json({ message: 'Agent already owned', alreadyOwned: true, user: cleanUser(), agent: normalizeAgent(agent) });
+      return res.json({ message: 'Agent already owned', alreadyOwned: true, user: cleanUser(), agent: await normalizeAgentWithSas(agent) });
     }
 
     user.agents.addToSet(agent._id);
@@ -211,7 +211,7 @@ router.post('/buy/:id', verifyToken, async (req, res) => {
       });
     }
 
-    res.json({ message: 'Agent added successfully', alreadyOwned: false, user: cleanUser(), agent: normalizeAgent(agent) });
+    res.json({ message: 'Agent added successfully', alreadyOwned: false, user: cleanUser(), agent: await normalizeAgentWithSas(agent) });
   } catch (e) {
     console.error('[agents.buy]', e);
     err(res, 500, 'Server error');
@@ -226,7 +226,7 @@ router.get('/:id/details', verifyToken, async (req, res) => {
     if (!agent) return err(res, 404, 'Agent not found');
     const buyers = await Transaction.distinct('buyerId', { agentId: agent._id });
     res.json({
-      agent: normalizeAgent(agent),
+      agent: await normalizeAgentWithSas(agent),
       usage: {
         totalUsers: buyers.length,
         planBreakdown: [
@@ -248,7 +248,7 @@ router.get('/:id', async (req, res) => {
     if (!isValidId(req.params.id)) return err(res, 404, 'Agent not found');
     const agent = await Agent.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).lean();
     if (!agent) return err(res, 404, 'Agent not found');
-    res.json(normalizeAgent(agent));
+    res.json(await normalizeAgentWithSas(agent));
   } catch {
     err(res, 404, 'Agent not found');
   }

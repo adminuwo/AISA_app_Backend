@@ -44,6 +44,8 @@ export const env = {
     Number.parseInt(process.env.AZURE_BLOB_SIGNED_URL_TTL_SECONDS || '3600', 10) || 3600,
     60
   ),
+  AZURE_SPEECH_KEY: clean(process.env.AZURE_SPEECH_KEY) || '',
+  AZURE_SPEECH_REGION: clean(process.env.AZURE_SPEECH_REGION) || 'centralindia',
 };
 
 export const isProd = env.NODE_ENV === 'production';

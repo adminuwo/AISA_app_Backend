@@ -1,10 +1,14 @@
 import { Router } from 'express';
 import { env } from '../config/env.js';
-import { verifyToken } from '../middleware/auth.js';
+import { optionalVerifyToken, verifyToken } from '../middleware/auth.js';
 import { transcribeWithOpenAI } from '../services/llm.service.js';
+import {
+  AISA_VOICE_CATALOG,
+  DEFAULT_VOICE_ID,
+  synthesizeWithAzureSpeech,
+} from '../services/tts.service.js';
 
 const router = Router();
-router.use(verifyToken);
 
 /** Returns true when a 16-bit PCM WAV is essentially silent (saves an API call). */
 function isSilentWav(buf) {
@@ -29,7 +33,7 @@ function isSilentWav(buf) {
 }
 
 /* POST /api/voice/transcribe  { audioBase64, mimeType, fileName, language } -> { text } */
-router.post('/transcribe', async (req, res, next) => {
+router.post('/transcribe', verifyToken, async (req, res, next) => {
   try {
     if (!env.OPENAI_API_KEY) {
       return res.status(503).json({
@@ -53,12 +57,64 @@ router.post('/transcribe', async (req, res, next) => {
   }
 });
 
-/* POST /api/voice/synthesize — text-to-speech is intentionally not enabled yet. */
-router.post('/synthesize', (_req, res) => {
-  res.status(501).json({
-    error: 'Text-to-speech is not enabled on this server yet.',
-    message: 'Text-to-speech is not enabled on this server yet.',
+/* GET /api/voice/voices -> curated neural voice catalog */
+router.get('/voices', optionalVerifyToken, (_req, res) => {
+  res.json({
+    defaultVoiceId: DEFAULT_VOICE_ID,
+    voices: AISA_VOICE_CATALOG.map(({ id, name, gender, accent, tagline }) => ({
+      id,
+      name,
+      gender,
+      accent,
+      tagline,
+    })),
   });
+});
+
+/* POST /api/voice/synthesize  { text, languageCode?, voiceId?, gender?, rate?, pitch?, format? } -> audio/mpeg (or JSON) */
+router.post('/synthesize', optionalVerifyToken, async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const text = String(b.text || '').trim();
+    if (!text) {
+      return res.status(400).json({ error: 'text is required', message: 'text is required' });
+    }
+
+    const effectiveVoiceId =
+      String(b.voiceId || req.user?.personalizations?.voiceId || DEFAULT_VOICE_ID).trim();
+
+    const result = await synthesizeWithAzureSpeech({
+      text,
+      languageCode: b.languageCode || b.language || 'en-IN',
+      voiceId: effectiveVoiceId,
+      gender: b.gender || 'FEMALE',
+      rate: b.rate ?? 1.0,
+      pitch: b.pitch ?? 1.0,
+    });
+
+    res.setHeader('X-TTS-Voice', result.voice);
+    res.setHeader('X-TTS-Script', result.detectedScript);
+    res.setHeader('X-TTS-Cached', result.cached ? '1' : '0');
+
+    if (b.format === 'json') {
+      return res.json({
+        audioBase64: result.audio.toString('base64'),
+        mimeType: result.mimeType,
+        voice: result.voice,
+        locale: result.locale,
+        detectedScript: result.detectedScript,
+      });
+    }
+
+    res.setHeader('Content-Type', result.mimeType);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.send(result.audio);
+  } catch (e) {
+    if (e.statusCode) {
+      return res.status(e.statusCode).json({ error: e.message, message: e.message });
+    }
+    next(e);
+  }
 });
 
 export default router;

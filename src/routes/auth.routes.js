@@ -25,6 +25,35 @@ import {
 const router = Router();
 const fail = (res, status, error) => res.status(status).json({ error, message: error });
 
+/** Detects country/region/city/timezone from client IP (fire-and-forget, never blocks auth). */
+async function detectAndSaveUserLocation(user, req) {
+  try {
+    const info = extractDeviceInfo(req);
+    const ip = info.ip;
+    if (!ip || ip === 'Unavailable' || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1)/.test(ip)) {
+      return;
+    }
+    const res = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return;
+    const geo = await res.json().catch(() => null);
+    if (!geo || geo.error || !geo.country_name) return;
+
+    const parts = [geo.city, geo.region, geo.country_name].filter(Boolean);
+    const locationLabel = parts.join(', ') || geo.country_name;
+    const $set = {
+      'profile.settings.country': geo.country_name,
+      'personalizations.region': locationLabel,
+      'personalizations.countryCode': geo.country_code || '',
+    };
+    if (geo.timezone) $set['profile.settings.timezone'] = geo.timezone;
+    await User.updateOne({ _id: user._id }, { $set });
+  } catch {
+    /* non-fatal */
+  }
+}
+
 /** Links any guest chat sessions from this device fingerprint to the newly logged-in user. */
 async function linkGuestSessionsToUser(user, req) {
   try {
@@ -57,6 +86,7 @@ router.post('/signup', async (req, res) => {
     const user = await User.create({ name, email, password: hashed, isVerified: true });
     await recordDeviceAndNotify(user, req, { isSignup: true });
     await linkGuestSessionsToUser(user, req);
+    void detectAndSaveUserLocation(user, req);
     const token = signToken(user);
     void welcomeEmail(name, email).catch(() => {});
 
@@ -93,6 +123,7 @@ router.post('/login', async (req, res) => {
     user.lastLogin = new Date();
     await recordDeviceAndNotify(user, req); // saves lastLogin too
     await linkGuestSessionsToUser(user, req);
+    void detectAndSaveUserLocation(user, req);
 
     res.status(200).json({
       id: user._id,
@@ -167,6 +198,7 @@ router.post('/google', async (req, res) => {
     user.lastLogin = new Date();
     await recordDeviceAndNotify(user, req, { isSignup: isNew });
     await linkGuestSessionsToUser(user, req);
+    void detectAndSaveUserLocation(user, req);
     if (isNew) void welcomeEmail(user.name, user.email).catch(() => {});
 
     res.status(200).json({

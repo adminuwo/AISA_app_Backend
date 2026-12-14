@@ -444,7 +444,9 @@ router.post('/:sessionId/message', optionalVerifyToken, async (req, res, next) =
     };
 
     const $set = { lastModified: Date.now() };
-    if (title) $set.title = title;
+    if (title && (!existing || !existing.title || existing.title === 'New Chat')) {
+      $set.title = title;
+    }
     if (userId) $set.userId = userId;
     else $set.guestId = guestId;
 

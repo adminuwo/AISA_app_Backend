@@ -60,6 +60,8 @@ function buildUserContextBlock(user) {
   const lines = [];
   if (user.name) lines.push(`Name: ${user.name}`);
   if (user.email) lines.push(`Email: ${user.email}`);
+  const region = user.personalizations?.region || user.profile?.settings?.country;
+  if (region) lines.push(`Location / Region: ${region}`);
   if (roles.length) lines.push(`Roles: ${roles.join(', ')}`);
   if (customRole) lines.push(`Custom Role: ${customRole}`);
   if (interests.length) lines.push(`Mainly Uses AISA For / Interests: ${interests.join(', ')}`);

@@ -1,10 +1,25 @@
+import crypto from 'crypto';
 import axios from 'axios';
 import { env } from '../config/env.js';
+import ChatSession from '../models/ChatSession.js';
+import User from '../models/User.js';
 import { AppError } from '../utils/AppError.js';
 
-const MAX_DOC_CHARS = 24000;
+const MAX_DOC_CHARS = 36000;
+const MAX_STORED_DOC_CHARS = 80000;
 const MAX_HISTORY_CHARS = 48000;
 const MAX_OUTPUT_TOKENS = 4096;
+const KEEP_RECENT_VERBATIM = 16;
+const SUMMARY_BATCH_THRESHOLD = 6;
+const MAX_SUMMARY_INPUT_CHARS = 24000;
+const MAX_USER_MEMORIES = 50;
+const MAX_MEMORY_CHARS = 300;
+const MAX_MEMORY_PROMPT_CHARS = 4000;
+const summarizingSessions = new Set();
+const extractingMemoryUsers = new Set();
+
+const MEMORY_TRIGGER_RE =
+  /\b(remember|don'?t forget|do not forget|save this|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh|mera naam|mera project|mera budget|meri company|bhoolna mat)\b/i;
 
 /* ---------------- Prompt construction ---------------- */
 
@@ -78,18 +93,62 @@ function buildUserContextBlock(user) {
     'AI PERSONALIZATION INSTRUCTIONS:',
     '- You are assisting an authenticated individual user.',
     '- Use their saved profile information when relevant to personalize explanations, examples, and recommendations.',
-    '- If the user asks about themselves (e.g. their name, profession/roles, interests, or what you know about them), answer using ONLY their saved profile information above.',
-    '- If any requested personal information is missing from the profile above, clearly state that you do not have that information. Never invent or assume personal facts.',
-    '- Treat profile information as helpful context, not as restrictions — allow the user to discuss any topic freely.',
+    '- When the user tells you new details in the current conversation (such as a project name, code, budget, goal, or preference), acknowledge and remember them naturally.',
+    '- If the user asks what you know about them, answer using ONLY their saved profile and saved user memories above plus anything they already shared in the current conversation. If none of those contain it, clearly state that you do not have that information. Never invent personal facts.',
+    '- Treat profile and memory information as helpful context, not as restrictions — allow the user to discuss any topic freely.',
   ].join('\n');
 }
 
-export function buildSystemInstruction({ systemInstruction, language, detectedLanguage, hasFiles, user }) {
+function buildSavedMemoriesBlock(user) {
+  if (!user || user.personalizations?.memoryEnabled === false) return '';
+  const memories = Array.isArray(user.memories) ? user.memories : [];
+  const items = [];
+  let used = 0;
+
+  for (let i = memories.length - 1; i >= 0; i--) {
+    const text = String(memories[i]?.content || '').trim();
+    if (!text) continue;
+    const line = `- ${text}`;
+    if (used + line.length + 1 > MAX_MEMORY_PROMPT_CHARS) break;
+    items.push(line);
+    used += line.length + 1;
+  }
+
+  if (items.length === 0) return '';
+  items.reverse();
+
+  return [
+    'SAVED USER MEMORIES (verified facts remembered across previous chats — use these naturally whenever relevant, even in a brand-new chat):',
+    ...items,
+  ].join('\n');
+}
+
+export function buildSystemInstruction({
+  systemInstruction,
+  language,
+  detectedLanguage,
+  hasFiles,
+  user,
+  sessionSummary,
+  documentContext,
+}) {
   const base = systemInstruction || IDENTITY;
   const parts = [base];
   const userContext = buildUserContextBlock(user);
   if (userContext) parts.push(userContext);
-  if (!hasFiles && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
+  const memoriesBlock = buildSavedMemoriesBlock(user);
+  if (memoriesBlock) parts.push(memoriesBlock);
+  if (sessionSummary && String(sessionSummary).trim()) {
+    parts.push(
+      `EARLIER CONVERSATION SUMMARY (use this to recall older turns in this chat accurately):\n${String(sessionSummary).trim()}`
+    );
+  }
+  if (documentContext && String(documentContext).trim()) {
+    parts.push(
+      `SESSION UPLOADED DOCUMENTS (files uploaded earlier in this chat — answer follow-up questions directly from this content without asking the user to re-upload):\n${String(documentContext).trim()}`
+    );
+  }
+  if (!hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
   parts.push(MEDIA_RULE);
   parts.push(MATH_FORMATTING_RULE);
   parts.push(languageDirective(language, detectedLanguage));
@@ -100,7 +159,7 @@ export function buildSystemInstruction({ systemInstruction, language, detectedLa
 
 const toArray = (v) => (Array.isArray(v) ? v : v ? [v] : []);
 
-async function documentToText(doc) {
+async function extractSingleDocument(doc) {
   const name = doc.name || 'document';
   const mime = String(doc.mimeType || 'application/pdf').toLowerCase();
   const ext = (name.split('.').pop() || '').toLowerCase();
@@ -113,7 +172,12 @@ async function documentToText(doc) {
       text = ((await pdfParse(buf)).text || '').trim();
       label = 'PDF Document';
       if (!text) {
-        return `[Attached PDF Document: ${name} — No selectable text could be extracted; it may be a scanned/image-based PDF.]`;
+        return {
+          name,
+          mimeType: mime,
+          extractedText: '',
+          promptBlock: `[Attached PDF Document: ${name} — No selectable text could be extracted; it may be a scanned/image-based PDF.]`,
+        };
       }
     } else if (mime.includes('wordprocessingml') || ext === 'docx') {
       const mammoth = await import('mammoth');
@@ -124,14 +188,99 @@ async function documentToText(doc) {
       /json|csv|xml/.test(mime) ||
       ['txt', 'md', 'csv', 'json', 'log', 'xml', 'html', 'js', 'ts', 'py'].includes(ext)
     ) {
-      text = buf.toString('utf8');
+      text = buf.toString('utf8').trim();
     } else {
-      return `[Attached File: ${name} (${mime}) — Please assist the user based on their question.]`;
+      return {
+        name,
+        mimeType: mime,
+        extractedText: '',
+        promptBlock: `[Attached File: ${name} (${mime}) — Please assist the user based on their question.]`,
+      };
     }
-    return `[Attached ${label}: ${name}]\n${text.slice(0, MAX_DOC_CHARS)}`;
+
+    const stored = text.slice(0, MAX_STORED_DOC_CHARS);
+    return {
+      name,
+      mimeType: mime,
+      extractedText: stored,
+      promptBlock: `[Attached ${label}: ${name}]\n${stored.slice(0, MAX_DOC_CHARS)}`,
+    };
   } catch (err) {
-    return `[Attached Document: ${name} — Unable to read full text (${err.message})]`;
+    return {
+      name,
+      mimeType: mime,
+      extractedText: '',
+      promptBlock: `[Attached Document: ${name} — Unable to read full text (${err.message})]`,
+    };
   }
+}
+
+export async function extractDocuments(documents) {
+  const results = [];
+  for (const d of toArray(documents)) {
+    if (d?.base64Data) {
+      results.push(await extractSingleDocument(d));
+    }
+  }
+  return results;
+}
+
+/**
+ * Selects full document text when stored session docs fit in budget, or ranks
+ * overlapping 1,500-char chunks by relevance to the current query for large files.
+ */
+export function selectRelevantDocumentContext(sessionDocuments, query, maxChars = MAX_DOC_CHARS) {
+  const docs = toArray(sessionDocuments).filter((d) => d?.extractedText && String(d.extractedText).trim());
+  if (docs.length === 0) return '';
+
+  const totalChars = docs.reduce((sum, d) => sum + d.extractedText.length + (d.name?.length || 0) + 32, 0);
+  if (totalChars <= maxChars) {
+    return docs.map((d) => `[Document: ${d.name}]\n${d.extractedText}`).join('\n\n');
+  }
+
+  const keywords = String(query || '')
+    .toLowerCase()
+    .split(/[^a-z0-9\u0900-\u097f]+/)
+    .filter((w) => w.length >= 3);
+
+  const CHUNK_SIZE = 1500;
+  const CHUNK_STEP = 1200;
+  const perDocBudget = Math.max(4000, Math.floor(maxChars / docs.length));
+  const sections = [];
+
+  for (const d of docs) {
+    const text = d.extractedText;
+    if (text.length <= perDocBudget) {
+      sections.push(`[Document: ${d.name}]\n${text}`);
+      continue;
+    }
+
+    const chunks = [];
+    for (let pos = 0; pos < text.length; pos += CHUNK_STEP) {
+      const slice = text.slice(pos, pos + CHUNK_SIZE);
+      const lower = slice.toLowerCase();
+      let score = pos === 0 ? 1000 : 0; // Always retain opening overview chunk
+      for (const kw of keywords) {
+        if (lower.includes(kw)) score += 10;
+      }
+      chunks.push({ pos, slice, score });
+      if (pos + CHUNK_SIZE >= text.length) break;
+    }
+
+    const chosen = [];
+    let used = 0;
+    for (const c of [...chunks].sort((a, b) => b.score - a.score || a.pos - b.pos)) {
+      if (used + c.slice.length > perDocBudget) continue;
+      chosen.push(c);
+      used += c.slice.length;
+    }
+    chosen.sort((a, b) => a.pos - b.pos);
+    sections.push(
+      `[Document: ${d.name} (relevant excerpts from ${text.length} chars)]\n${chosen.map((c) => c.slice).join('\n...\n')}`
+    );
+  }
+
+  return sections.join('\n\n').slice(0, maxChars);
 }
 
 /* ---------------- OpenAI ---------------- */
@@ -169,9 +318,200 @@ function applyHistoryBudget(history, maxChars = MAX_HISTORY_CHARS) {
 }
 
 /**
+ * Incrementally summarizes older turns in a ChatSession into `session.summary`
+ * once at least SUMMARY_BATCH_THRESHOLD messages sit outside the recent verbatim window.
+ */
+export async function refreshSessionSummary(sessionId) {
+  if (!sessionId || !env.OPENAI_API_KEY || summarizingSessions.has(sessionId)) return;
+  summarizingSessions.add(sessionId);
+
+  try {
+    const session = await ChatSession.findOne({ sessionId }).select('messages summary summarizedCount').lean();
+    const msgs = Array.isArray(session?.messages) ? session.messages : [];
+    const targetEnd = msgs.length - KEEP_RECENT_VERBATIM;
+    const prevCount = Math.max(0, Number(session?.summarizedCount) || 0);
+
+    if (targetEnd <= prevCount || targetEnd - prevCount < SUMMARY_BATCH_THRESHOLD) {
+      return;
+    }
+
+    const sliceToSummarize = msgs.slice(prevCount, targetEnd);
+    let transcript = '';
+    for (const m of sliceToSummarize) {
+      const text = String(m?.content || '').trim();
+      if (!text) continue;
+      const speaker = m.role === 'user' ? 'User' : 'Assistant';
+      const line = `${speaker}: ${text}\n`;
+      if (transcript.length + line.length > MAX_SUMMARY_INPUT_CHARS) break;
+      transcript += line;
+    }
+
+    if (!transcript.trim()) return;
+
+    const existingSummary = String(session?.summary || '').trim();
+    const prompt = [
+      existingSummary ? `Previous summary:\n${existingSummary}\n` : '',
+      `Newer turns to fold into the summary:\n${transcript}`,
+      'Produce an updated concise bullet summary (max 250 words) preserving user goals, names, codes, decisions, constraints, and key facts. Do not invent anything.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const { data } = await axios.post(
+      'https://api.openai.com/v1/chat/completions',
+      {
+        model: env.OPENAI_MODEL,
+        max_tokens: 450,
+        messages: [
+          {
+            role: 'system',
+            content: 'You compress conversation history into factual, concise memory summaries.',
+          },
+          { role: 'user', content: prompt },
+        ],
+      },
+      {
+        headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` },
+        timeout: 30000,
+      }
+    );
+
+    const nextSummary = String(data?.choices?.[0]?.message?.content || '').trim();
+    if (!nextSummary) return;
+
+    await ChatSession.updateOne(
+      { sessionId },
+      { $set: { summary: nextSummary, summarizedCount: targetEnd } }
+    );
+    console.log(
+      `[LLM Summary] session=${sessionId} summarized=${prevCount}->${targetEnd} totalMsgs=${msgs.length} chars=${nextSummary.length}`
+    );
+  } catch (err) {
+    console.warn(`[LLM Summary] skipped for ${sessionId}:`, err?.message || err);
+  } finally {
+    summarizingSessions.delete(sessionId);
+  }
+}
+
+/**
+ * Extracts durable user facts or explicit "remember / forget" instructions from a chat turn
+ * and persists them to `User.memories[]` for cross-chat recall. Runs in the background.
+ */
+export async function extractAndSaveMemories(userId, userMessage) {
+  const uid = String(userId || '').trim();
+  const text = String(userMessage || '').trim();
+  if (!uid || !text || !env.OPENAI_API_KEY) return;
+  if (text.length < 8 || !MEMORY_TRIGGER_RE.test(text)) return;
+  if (extractingMemoryUsers.has(uid)) return;
+
+  extractingMemoryUsers.add(uid);
+  try {
+    const user = await User.findById(uid).select('memories personalizations');
+    if (!user || user.personalizations?.memoryEnabled === false) return;
+
+    const current = Array.isArray(user.memories) ? user.memories : [];
+    const existingList =
+      current.length > 0
+        ? current.map((m) => `- [${m.id}] ${m.content}`).join('\n')
+        : '(none)';
+
+    const { data } = await axios.post(
+      'https://api.openai.com/v1/chat/completions',
+      {
+        model: env.OPENAI_MODEL,
+        temperature: 0,
+        max_tokens: 280,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content: [
+              'You extract durable long-term user memories for an AI assistant.',
+              'Return ONLY valid JSON: {"add":[{"content":"...","category":"personal|project|work|preference|general"}],"removeIds":["mem_..."]}.',
+              'Rules:',
+              '- ONLY add concrete, reusable facts the user explicitly stated about themselves, their projects, codes, budgets, roles, goals, or preferences, or explicitly asked to remember.',
+              '- Write each fact concisely (1 short sentence, max 200 chars, e.g. "User\'s secret project code is APOLLO-99"). Split distinct facts or keep closely related ones clear and complete.',
+              '- Ignore pure questions, temporary one-off tasks, or facts already stored in Existing Memories.',
+              '- If the user updates an existing memory value, include the old memory id in removeIds and add the updated fact in add.',
+              '- If the user asks to forget/delete something in Existing Memories, include its id in removeIds.',
+              '- If nothing should be added or removed, return {"add":[],"removeIds":[]}.',
+            ].join('\n'),
+          },
+          {
+            role: 'user',
+            content: `Existing Memories:\n${existingList}\n\nLatest User Message:\n${text.slice(0, 1500)}`,
+          },
+        ],
+      },
+      {
+        headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` },
+        timeout: 20000,
+      }
+    );
+
+    const rawJson = String(data?.choices?.[0]?.message?.content || '').trim();
+    if (!rawJson) return;
+    const parsed = JSON.parse(rawJson);
+
+    const removeSet = new Set(
+      Array.isArray(parsed?.removeIds) ? parsed.removeIds.map((id) => String(id || '').trim()).filter(Boolean) : []
+    );
+    const toAdd = Array.isArray(parsed?.add) ? parsed.add : [];
+
+    let next = current.filter((m) => !removeSet.has(String(m?.id || '')));
+    const removedCount = current.length - next.length;
+
+    let addedCount = 0;
+    const now = new Date();
+    for (const item of toAdd.slice(0, 5)) {
+      const content = String(item?.content || '').replace(/\s+/g, ' ').trim().slice(0, MAX_MEMORY_CHARS);
+      if (content.length < 4) continue;
+      const norm = content.toLowerCase();
+      if (next.some((m) => String(m?.content || '').trim().toLowerCase() === norm)) continue;
+
+      const category = String(item?.category || 'general').trim().slice(0, 40) || 'general';
+      next.push({
+        id: `mem_${crypto.randomBytes(6).toString('hex')}`,
+        content,
+        category,
+        source: 'auto',
+        createdAt: now,
+        updatedAt: now,
+      });
+      addedCount += 1;
+    }
+
+    if (addedCount === 0 && removedCount === 0) return;
+
+    if (next.length > MAX_USER_MEMORIES) {
+      next = next.slice(-MAX_USER_MEMORIES);
+    }
+
+    user.memories = next;
+    user.markModified('memories');
+    await user.save();
+
+    console.log(
+      `[LLM Memory] user=${uid} added=${addedCount} removed=${removedCount} total=${next.length}`
+    );
+  } catch (err) {
+    console.warn(`[LLM Memory] skipped for user=${uid}:`, err?.message || err);
+  } finally {
+    extractingMemoryUsers.delete(uid);
+  }
+}
+
+/**
  * @returns {Promise<string>} assistant reply
  */
-export async function generateReply({ content, history = [], systemInstruction, images, documents }) {
+export async function generateReply({
+  content,
+  history = [],
+  systemInstruction,
+  images,
+  documents,
+  extractedDocs,
+}) {
   if (!env.OPENAI_API_KEY) {
     throw new AppError('AI service is not configured (OPENAI_API_KEY missing).', 503);
   }
@@ -181,8 +521,11 @@ export async function generateReply({ content, history = [], systemInstruction, 
   const messages = [{ role: 'system', content: systemInstruction }, ...budgetedHistory];
 
   let userText = String(content || '');
-  for (const d of toArray(documents)) {
-    if (d?.base64Data) userText += `\n\n${await documentToText(d)}`;
+  const resolvedDocs = Array.isArray(extractedDocs)
+    ? extractedDocs
+    : await extractDocuments(documents);
+  for (const d of resolvedDocs) {
+    if (d?.promptBlock) userText += `\n\n${d.promptBlock}`;
   }
   const imgs = toArray(images).filter((i) => i?.base64Data && String(i.mimeType || '').startsWith('image/'));
   if (imgs.length) {

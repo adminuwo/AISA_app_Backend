@@ -16,6 +16,17 @@ const messageSchema = new mongoose.Schema({
   videoUrl: String,
 });
 
+const sessionDocumentSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true },
+    mimeType: { type: String, default: '' },
+    extractedText: { type: String, default: '' },
+    charCount: { type: Number, default: 0 },
+    uploadedAt: { type: Number, default: Date.now },
+  },
+  { _id: false }
+);
+
 const chatSessionSchema = new mongoose.Schema(
   {
     sessionId: { type: String, required: true, unique: true, index: true },
@@ -34,6 +45,9 @@ const chatSessionSchema = new mongoose.Schema(
     forkedFromShareId: { type: String, index: true },
     lastModified: { type: Number, default: Date.now },
     detectedMode: { type: String, default: 'NORMAL_CHAT' },
+    summary: { type: String, default: '' },
+    summarizedCount: { type: Number, default: 0 },
+    sessionDocuments: [sessionDocumentSchema],
   },
   { timestamps: true }
 );

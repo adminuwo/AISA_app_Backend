@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import User, { USER_SAFE_SELECT } from '../models/User.js';
 import ChatSession from '../models/ChatSession.js';
@@ -209,6 +210,117 @@ router.post('/personalizations/reset', async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message, message: err.message });
+  }
+});
+
+/* ========================= Saved Long-Term Memories ========================= */
+const MAX_USER_MEMORIES = 50;
+const MAX_MEMORY_CHARS = 300;
+
+/* GET /memories */
+router.get('/memories', async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('memories personalizations').lean();
+    if (!user) return msg(res, 404, 'User not found');
+    const memories = Array.isArray(user.memories) ? user.memories : [];
+    res.json({
+      memories,
+      memoryEnabled: user.personalizations?.memoryEnabled !== false,
+    });
+  } catch (err) {
+    console.error('[user.memories.get]', err);
+    msg(res, 500, 'Failed to load saved memories');
+  }
+});
+
+/* POST /memories  { content, category? } */
+router.post('/memories', async (req, res) => {
+  try {
+    const raw = String(req.body?.content || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return msg(res, 400, 'Memory content is required');
+    const content = raw.slice(0, MAX_MEMORY_CHARS);
+    const category = String(req.body?.category || 'general').trim().slice(0, 40) || 'general';
+
+    const user = await User.findById(req.user.id);
+    if (!user) return msg(res, 404, 'User not found');
+
+    const current = Array.isArray(user.memories) ? user.memories : [];
+    const norm = content.toLowerCase();
+    const existing = current.find((m) => String(m?.content || '').trim().toLowerCase() === norm);
+    const now = new Date();
+
+    let savedMemory;
+    if (existing) {
+      existing.content = content;
+      existing.category = category;
+      existing.source = 'manual';
+      existing.updatedAt = now;
+      savedMemory = existing;
+    } else {
+      savedMemory = {
+        id: `mem_${crypto.randomBytes(6).toString('hex')}`,
+        content,
+        category,
+        source: 'manual',
+        createdAt: now,
+        updatedAt: now,
+      };
+      current.push(savedMemory);
+      if (current.length > MAX_USER_MEMORIES) {
+        current.splice(0, current.length - MAX_USER_MEMORIES);
+      }
+    }
+
+    user.memories = current;
+    user.markModified('memories');
+    await user.save();
+
+    res.status(201).json({
+      success: true,
+      memory: savedMemory,
+      memories: user.memories,
+    });
+  } catch (err) {
+    console.error('[user.memories.post]', err);
+    msg(res, 500, 'Failed to save memory');
+  }
+});
+
+/* DELETE /memories/:memoryId */
+router.delete('/memories/:memoryId', async (req, res) => {
+  try {
+    const memoryId = String(req.params.memoryId || '').trim();
+    if (!memoryId) return msg(res, 400, 'memoryId is required');
+
+    const user = await User.findById(req.user.id);
+    if (!user) return msg(res, 404, 'User not found');
+
+    const current = Array.isArray(user.memories) ? user.memories : [];
+    user.memories = current.filter((m) => String(m?.id || '') !== memoryId);
+    user.markModified('memories');
+    await user.save();
+
+    res.json({ success: true, memories: user.memories });
+  } catch (err) {
+    console.error('[user.memories.deleteOne]', err);
+    msg(res, 500, 'Failed to delete memory');
+  }
+});
+
+/* DELETE /memories */
+router.delete('/memories', async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return msg(res, 404, 'User not found');
+
+    user.memories = [];
+    user.markModified('memories');
+    await user.save();
+
+    res.json({ success: true, memories: [] });
+  } catch (err) {
+    console.error('[user.memories.deleteAll]', err);
+    msg(res, 500, 'Failed to clear memories');
   }
 });
 

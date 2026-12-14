@@ -10,6 +10,18 @@ const knownDeviceSchema = new mongoose.Schema({
   loggedOutAt: { type: Date },
 });
 
+const memorySchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true },
+    content: { type: String, required: true, trim: true },
+    category: { type: String, default: 'general', trim: true },
+    source: { type: String, enum: ['auto', 'manual'], default: 'auto' },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     name: { type: String, required: true },
@@ -74,6 +86,7 @@ const userSchema = new mongoose.Schema(
       chatsSinceOnboardingSkip: { type: Number, default: 0 },
       profileUpdatedAt: { type: Date, default: null },
     },
+    memories: { type: [memorySchema], default: [] },
     expoPushTokens: { type: [String], default: [] },
     knownDevices: [knownDeviceSchema],
     lastLogin: Date,

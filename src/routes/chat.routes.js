@@ -6,7 +6,15 @@ import GuestUsage from '../models/GuestUsage.js';
 import User from '../models/User.js';
 import { env } from '../config/env.js';
 import { optionalVerifyToken, verifyToken } from '../middleware/auth.js';
-import { buildSystemInstruction, generateReply, postProcessReply } from '../services/llm.service.js';
+import {
+  buildSystemInstruction,
+  extractAndSaveMemories,
+  extractDocuments,
+  generateReply,
+  postProcessReply,
+  refreshSessionSummary,
+  selectRelevantDocumentContext,
+} from '../services/llm.service.js';
 import { uploadChatAttachment } from '../services/avatar.service.js';
 import { detectLanguage, escapeHtml } from '../utils/helpers.js';
 
@@ -53,6 +61,89 @@ async function authorize(req, session) {
 }
 
 const genSessionId = () => `sess_${crypto.randomBytes(8).toString('hex')}`;
+
+/**
+ * Resolves the authoritative conversation history and summary for a chat turn.
+ * Prefers stored DB messages (+ rolling summary) when `sessionId` matches the current branch,
+ * and falls back to client-supplied `history` when editing/branching or on unsaved sessions.
+ */
+async function resolveSessionContext(req, sessionId, clientHistory) {
+  const fallback = Array.isArray(clientHistory) ? clientHistory : [];
+  if (!sessionId) return { history: fallback, summary: '', sessionDocuments: [] };
+
+  const session = await ChatSession.findOne({ sessionId }).select(
+    'userId guestId messages summary summarizedCount sessionDocuments'
+  );
+  if (!session || !(await authorize(req, session))) {
+    return { history: fallback, summary: '', sessionDocuments: [] };
+  }
+
+  const sessionDocuments = Array.isArray(session.sessionDocuments) ? session.sessionDocuments : [];
+  const dbMsgs = Array.isArray(session.messages) ? session.messages : [];
+  if (dbMsgs.length === 0) {
+    return { history: fallback, summary: session.summary || '', sessionDocuments };
+  }
+
+  // Respect client branch history if user edited/regenerated an earlier message
+  if (fallback.length > 0) {
+    const lastClient = String(fallback[fallback.length - 1]?.content ?? fallback[fallback.length - 1]?.text ?? '').trim();
+    const lastDb = String(dbMsgs[dbMsgs.length - 1]?.content ?? '').trim();
+    if (lastClient && lastDb && lastClient !== lastDb) {
+      return { history: fallback, summary: '', sessionDocuments };
+    }
+  }
+
+  const startIdx = Math.max(0, Math.min(Number(session.summarizedCount) || 0, dbMsgs.length));
+  const recentDbHistory = dbMsgs.slice(startIdx).map((m) => ({
+    role: m.role === 'user' ? 'user' : 'assistant',
+    content: m.content,
+  }));
+
+  return {
+    history: recentDbHistory.length > 0 ? recentDbHistory : fallback,
+    summary: session.summary || '',
+    sessionDocuments,
+  };
+}
+
+const MAX_SESSION_DOCUMENTS = 5;
+
+async function persistSessionDocuments(req, sessionId, extractedDocs) {
+  if (!sessionId || !Array.isArray(extractedDocs)) return;
+  const storable = extractedDocs
+    .filter((d) => d?.extractedText)
+    .map((d) => ({
+      name: d.name || 'document',
+      mimeType: d.mimeType || '',
+      extractedText: d.extractedText,
+      charCount: d.extractedText.length,
+      uploadedAt: Date.now(),
+    }));
+  if (storable.length === 0) return;
+
+  const { userId, guestId } = identity(req);
+  if (!userId && !guestId) return;
+
+  const existing = await ChatSession.findOne({ sessionId }).select('userId guestId sessionDocuments');
+  if (existing && !(await authorize(req, existing))) return;
+
+  const prev = Array.isArray(existing?.sessionDocuments) ? existing.sessionDocuments : [];
+  const newNames = new Set(storable.map((d) => d.name));
+  const merged = [...prev.filter((d) => !newNames.has(d.name)), ...storable].slice(-MAX_SESSION_DOCUMENTS);
+
+  const $set = { sessionDocuments: merged, lastModified: Date.now() };
+  if (userId) $set.userId = userId;
+  else $set.guestId = guestId;
+
+  const session = await ChatSession.findOneAndUpdate(
+    { sessionId },
+    { $set },
+    { new: true, upsert: true }
+  );
+  if (userId && session?._id) {
+    await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: session._id } });
+  }
+}
 
 /* ============================ POST /api/chat ============================ */
 router.post('/', optionalVerifyToken, async (req, res, next) => {
@@ -101,18 +192,37 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     }
 
     const detectedLanguage = detectLanguage(content);
+    const {
+      history: resolvedHistory,
+      summary: sessionSummary,
+      sessionDocuments,
+    } = await resolveSessionContext(req, b.sessionId, b.history);
+
+    const extractedDocs = await extractDocuments(documents);
+    if (extractedDocs.length > 0 && b.sessionId) {
+      await persistSessionDocuments(req, b.sessionId, extractedDocs).catch((docErr) => {
+        console.warn('[chat.docs] failed to persist session documents:', docErr?.message || docErr);
+      });
+    }
+
+    // Avoid duplicating a newly uploaded doc in both systemInstruction and userText
+    const freshNames = new Set(extractedDocs.map((d) => d.name));
+    const priorDocs = sessionDocuments.filter((d) => !freshNames.has(d.name));
+    const documentContext = selectRelevantDocumentContext(priorDocs, content);
 
     const reply = await generateReply({
       content,
-      history: b.history,
+      history: resolvedHistory,
       images,
-      documents,
+      extractedDocs,
       systemInstruction: buildSystemInstruction({
         systemInstruction: b.systemInstruction,
         language: b.language,
         detectedLanguage,
-        hasFiles,
+        hasFiles: hasFiles || Boolean(documentContext),
         user: req.user,
+        sessionSummary,
+        documentContext,
       }),
     });
 
@@ -127,6 +237,10 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
         { _id: req.user.id },
         { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
       );
+    }
+
+    if (req.user?.id && req.user.personalizations?.memoryEnabled !== false) {
+      void extractAndSaveMemories(req.user.id, content);
     }
 
     res.json({
@@ -158,19 +272,6 @@ router.get('/', optionalVerifyToken, async (req, res, next) => {
 router.get('/lock-pin/status', verifyToken, async (req, res, next) => {
   try {
     const u = await User.findById(req.user.id).select('+chatLockPinHash');
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
-
     res.json({ hasPin: Boolean(u?.chatLockPinHash) });
   } catch (e) {
     next(e);
@@ -186,19 +287,6 @@ router.post('/lock-pin/setup', verifyToken, async (req, res, next) => {
     const hash = await bcrypt.hash(pin, await bcrypt.genSalt(10));
     const u = await User.findByIdAndUpdate(req.user.id, { chatLockPinHash: hash });
     if (!u) return err(res, 404, 'User account not found.');
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
-
     res.json({ success: true, hasPin: true });
   } catch (e) {
     next(e);
@@ -212,19 +300,6 @@ router.post('/lock-pin/verify', verifyToken, async (req, res, next) => {
     const u = await User.findById(req.user.id).select('+chatLockPinHash');
     if (!u?.chatLockPinHash) return err(res, 400, 'No chat lock PIN has been created yet.');
     if (!(await bcrypt.compare(pin, u.chatLockPinHash))) return err(res, 401, 'Incorrect 4-digit PIN. Please try again.');
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
-
     res.json({ success: true, verified: true });
   } catch (e) {
     next(e);
@@ -315,18 +390,6 @@ router.post('/shared/:shareId/continue', verifyToken, async (req, res, next) => 
       lastModified: now,
     });
     await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: fork._id } });
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
 
     res.json({ success: true, sessionId: fork.sessionId, title: fork.title, messages: fork.messages, forked: true });
   } catch (e) {
@@ -444,7 +507,9 @@ router.post('/:sessionId/message', optionalVerifyToken, async (req, res, next) =
     };
 
     const $set = { lastModified: Date.now() };
-    if (title) $set.title = title;
+    if (title && (!existing || !existing.title || existing.title === 'New Chat')) {
+      $set.title = title;
+    }
     if (userId) $set.userId = userId;
     else $set.guestId = guestId;
 
@@ -454,6 +519,9 @@ router.post('/:sessionId/message', optionalVerifyToken, async (req, res, next) =
       { new: true, upsert: true, runValidators: true }
     );
     if (userId) await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: session._id } });
+    if (msg.role === 'assistant' || msg.role === 'model') {
+      void refreshSessionSummary(sessionId);
+    }
     res.json(session);
   } catch (e) {
     next(e);
@@ -475,20 +543,15 @@ router.delete('/:sessionId/message/:messageId', optionalVerifyToken, async (req,
     const next_ = session.messages[idx + 1];
     if (next_ && next_.role === 'model' && next_.id) ids.push(next_.id);
 
-    await ChatSession.updateOne({ _id: session._id }, { $pull: { messages: { id: { $in: ids } } } });
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
+    const remainingCount = Math.max(0, (session.messages?.length || 0) - ids.length);
+    const summarizedCount = Number(session.summarizedCount) || 0;
+    const invalidatesSummary =
+      summarizedCount > 0 && (idx < summarizedCount || remainingCount <= summarizedCount);
+    const updateDoc = invalidatesSummary
+      ? { $pull: { messages: { id: { $in: ids } } }, $set: { summary: '', summarizedCount: 0 } }
+      : { $pull: { messages: { id: { $in: ids } } } };
 
+    await ChatSession.updateOne({ _id: session._id }, updateDoc);
     res.json({ success: true, removedCount: ids.length });
   } catch (e) {
     next(e);
@@ -549,19 +612,6 @@ router.patch('/:sessionId/meta', optionalVerifyToken, async (req, res, next) => 
       { new: true }
     );
     if (!session) return err(res, 404, 'Session not found or access denied');
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
-
     res.json({ success: true, session });
   } catch (e) {
     next(e);
@@ -580,19 +630,6 @@ router.delete('/:sessionId', optionalVerifyToken, async (req, res, next) => {
     }
     await ChatSession.deleteOne({ _id: session._id });
     if (req.user) await User.findByIdAndUpdate(req.user.id, { $pull: { chatSessions: session._id } });
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
-
     res.json({ message: 'History cleared' });
   } catch (e) {
     next(e);

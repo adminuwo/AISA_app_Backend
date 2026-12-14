@@ -10,6 +10,7 @@ import {
   buildSystemInstruction,
   extractAndSaveMemories,
   extractDocuments,
+  findRelevantPastChatsContext,
   generateReply,
   postProcessReply,
   refreshSessionSummary,
@@ -209,6 +210,9 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     const freshNames = new Set(extractedDocs.map((d) => d.name));
     const priorDocs = sessionDocuments.filter((d) => !freshNames.has(d.name));
     const documentContext = selectRelevantDocumentContext(priorDocs, content);
+    const pastChatsContext = req.user
+      ? await findRelevantPastChatsContext(req.user, b.sessionId, content)
+      : '';
 
     const reply = await generateReply({
       content,
@@ -223,6 +227,7 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
         user: req.user,
         sessionSummary,
         documentContext,
+        pastChatsContext,
       }),
     });
 

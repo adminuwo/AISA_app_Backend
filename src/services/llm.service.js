@@ -15,8 +15,25 @@ const MAX_SUMMARY_INPUT_CHARS = 24000;
 const MAX_USER_MEMORIES = 50;
 const MAX_MEMORY_CHARS = 300;
 const MAX_MEMORY_PROMPT_CHARS = 4000;
+const MAX_PAST_CHATS_SCAN = 25;
+const MAX_PAST_CHATS_RESULTS = 4;
+const MAX_PAST_CHATS_CHARS = 4500;
 const summarizingSessions = new Set();
 const extractingMemoryUsers = new Set();
+
+const PAST_CHAT_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was',
+  'one', 'our', 'out', 'has', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see',
+  'two', 'way', 'who', 'did', 'get', 'let', 'put', 'say', 'she', 'too', 'use', 'what',
+  'when', 'where', 'which', 'with', 'this', 'that', 'from', 'have', 'been', 'will',
+  'your', 'about', 'into', 'more', 'some', 'than', 'them', 'then', 'they', 'were',
+  'would', 'could', 'should', 'there', 'their', 'before', 'after', 'please', 'tell',
+  'give', 'know', 'earlier', 'previous', 'chat', 'chats', 'message', 'messages',
+  'history', 'does', 'dont', 'didnt', 'just', 'like', 'also', 'very', 'much', 'want',
+]);
+
+const PAST_CHAT_OVERVIEW_RE =
+  /\b(previous chats?|past chats?|other chats?|last chat|earlier chat|chat history|what did we (talk|discuss)|remember from (earlier|before|last))\b/i;
 
 const MEMORY_TRIGGER_RE =
   /\b(remember|don'?t forget|do not forget|save this|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh|mera naam|mera project|mera budget|meri company|bhoolna mat)\b/i;
@@ -92,7 +109,8 @@ function buildUserContextBlock(user) {
     '- You are assisting an authenticated individual user.',
     '- Use their saved profile information when relevant to personalize explanations, examples, and recommendations.',
     '- When the user tells you new details in the current conversation (such as a project name, code, budget, goal, or preference), acknowledge and remember them naturally.',
-    '- If the user asks what you know about them, answer using ONLY their saved profile and saved user memories above plus anything they already shared in the current conversation. If none of those contain it, clearly state that you do not have that information. Never invent personal facts.',
+    '- If the user asks what you know about them or about earlier discussions, answer using ONLY their saved profile, saved user memories, relevant past chat excerpts above, plus anything shared in the current conversation. Never invent personal facts.',
+    '- Never confidently deny past values or earlier history if you simply have no record of them; instead state that you only see the currently saved information and do not have an earlier record.',
     '- Treat profile and memory information as helpful context, not as restrictions — allow the user to discuss any topic freely.',
   ].join('\n');
 }
@@ -129,6 +147,7 @@ export function buildSystemInstruction({
   user,
   sessionSummary,
   documentContext,
+  pastChatsContext,
 }) {
   const base = systemInstruction || IDENTITY;
   const parts = [base];
@@ -136,6 +155,11 @@ export function buildSystemInstruction({
   if (userContext) parts.push(userContext);
   const memoriesBlock = buildSavedMemoriesBlock(user);
   if (memoriesBlock) parts.push(memoriesBlock);
+  if (pastChatsContext && String(pastChatsContext).trim()) {
+    parts.push(
+      `RELEVANT EXCERPTS FROM USER'S OTHER PAST CHATS (verified history from the user's other unlocked chats — use these accurately alongside Saved User Memories, including when a past chat shows an earlier value before a newer update):\n${String(pastChatsContext).trim()}`
+    );
+  }
   if (sessionSummary && String(sessionSummary).trim()) {
     parts.push(
       `EARLIER CONVERSATION SUMMARY (use this to recall older turns in this chat accurately):\n${String(sessionSummary).trim()}`
@@ -430,7 +454,7 @@ export async function extractAndSaveMemories(userId, userMessage) {
               '- ONLY add concrete, reusable facts the user explicitly stated about themselves, their projects, codes, budgets, roles, goals, or preferences, or explicitly asked to remember.',
               '- Write each fact concisely (1 short sentence, max 200 chars, e.g. "User\'s secret project code is APOLLO-99"). Split distinct facts or keep closely related ones clear and complete.',
               '- Ignore pure questions, temporary one-off tasks, or facts already stored in Existing Memories.',
-              '- If the user updates an existing memory value, include the old memory id in removeIds and add the updated fact in add.',
+              '- If the user updates an existing memory value (for example, changing a budget from ₹50,000 to ₹90,000), include the old memory id in removeIds and add ONE updated memory that clearly states both the current value and the previous value (e.g. "User\'s budget is ₹90,000 (previously ₹50,000)").',
               '- If the user asks to forget/delete something in Existing Memories, include its id in removeIds.',
               '- If nothing should be added or removed, return {"add":[],"removeIds":[]}.',
             ].join('\n'),
@@ -496,6 +520,174 @@ export async function extractAndSaveMemories(userId, userMessage) {
     console.warn(`[LLM Memory] skipped for user=${uid}:`, err?.message || err);
   } finally {
     extractingMemoryUsers.delete(uid);
+  }
+}
+
+function normalizeForSearch(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/(\d),(\d)/g, '$1$2');
+}
+
+function extractSearchTokens(query) {
+  const norm = normalizeForSearch(query);
+  const tokens = new Set();
+  for (const raw of norm.split(/[^a-z0-9\u0900-\u097f]+/)) {
+    if (!raw) continue;
+    if (/^\d{2,}$/.test(raw)) {
+      tokens.add(raw);
+      continue;
+    }
+    // Split currency/prefix-attached numbers like "rs50000" -> "50000"
+    const numMatch = raw.match(/\d{2,}/g);
+    if (numMatch) {
+      for (const n of numMatch) tokens.add(n);
+    }
+    if (raw.length >= 3 && !PAST_CHAT_STOP_WORDS.has(raw)) {
+      tokens.add(raw);
+    }
+  }
+  return [...tokens].slice(0, 14);
+}
+
+/**
+ * Phase 5: Searches the authenticated user's recent unlocked past chats (excluding the active session)
+ * and returns concise, relevant excerpts for cross-chat history recall (like ChatGPT "Reference chat history").
+ */
+export async function findRelevantPastChatsContext(user, currentSessionId, query) {
+  const uid = String(user?.id || user?._id || '').trim();
+  if (!uid) return '';
+  if (user.personalizations?.memoryEnabled === false || user.personalizations?.referenceChatHistory === false) {
+    return '';
+  }
+
+  const text = String(query || '').trim();
+  if (text.length < 4) return '';
+
+  const tokens = extractSearchTokens(text);
+  const wantsOverview = PAST_CHAT_OVERVIEW_RE.test(text);
+  if (tokens.length === 0 && !wantsOverview) return '';
+
+  try {
+    const filter = {
+      userId: uid,
+      isLocked: { $ne: true },
+      isArchived: { $ne: true },
+    };
+    if (currentSessionId) {
+      filter.sessionId = { $ne: String(currentSessionId) };
+    }
+
+    const sessions = await ChatSession.find(filter)
+      .select('sessionId title summary lastModified messages')
+      .sort({ lastModified: -1 })
+      .limit(MAX_PAST_CHATS_SCAN)
+      .lean();
+
+    if (!sessions.length) return '';
+
+    const scored = [];
+    for (let sIdx = 0; sIdx < sessions.length; sIdx++) {
+      const s = sessions[sIdx];
+      const msgs = Array.isArray(s.messages) ? s.messages : [];
+      if (!msgs.length && !s.summary) continue;
+
+      const titleNorm = normalizeForSearch(s.title);
+      const summaryNorm = normalizeForSearch(s.summary);
+      let sessionScore = 0;
+
+      for (const tok of tokens) {
+        const weight = /^\d{2,}$/.test(tok) ? 14 : tok.length >= 6 ? 10 : 7;
+        if (titleNorm.includes(tok)) sessionScore += weight;
+        if (summaryNorm.includes(tok)) sessionScore += weight;
+      }
+
+      const matchedMsgs = [];
+      for (let i = 0; i < msgs.length; i++) {
+        const content = String(msgs[i]?.content || '').trim();
+        if (!content) continue;
+        const norm = normalizeForSearch(content);
+        let msgScore = 0;
+        for (const tok of tokens) {
+          if (norm.includes(tok)) {
+            msgScore += /^\d{2,}$/.test(tok) ? 16 : tok.length >= 6 ? 10 : 6;
+          }
+        }
+        if (msgScore > 0) {
+          matchedMsgs.push({ idx: i, score: msgScore });
+          sessionScore += msgScore;
+        }
+      }
+
+      if (sessionScore > 0) {
+        // Gentle recency tie-breaker
+        const recencyBonus = Math.max(0, MAX_PAST_CHATS_SCAN - sIdx) * 0.25;
+        scored.push({ session: s, msgs, matchedMsgs, score: sessionScore + recencyBonus });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || (b.session.lastModified || 0) - (a.session.lastModified || 0));
+    const top = scored.slice(0, MAX_PAST_CHATS_RESULTS);
+
+    const blocks = [];
+    let used = 0;
+
+    for (const item of top) {
+      const { session: s, msgs, matchedMsgs } = item;
+      const dateStr = s.lastModified
+        ? new Date(s.lastModified).toISOString().slice(0, 10)
+        : '';
+      const header = `[Past Chat: "${String(s.title || 'Untitled').slice(0, 80)}"${dateStr ? ` (${dateStr})` : ''}]`;
+      const lines = [header];
+
+      if (s.summary && String(s.summary).trim()) {
+        lines.push(`Summary: ${String(s.summary).trim().slice(0, 400)}`);
+      }
+
+      const pickedIndices = new Set();
+      for (const m of [...matchedMsgs].sort((a, b) => b.score - a.score || b.idx - a.idx).slice(0, 3)) {
+        pickedIndices.add(m.idx);
+        // Include immediate assistant reply when a user message matched
+        if (msgs[m.idx]?.role === 'user' && msgs[m.idx + 1]?.content) {
+          pickedIndices.add(m.idx + 1);
+        }
+      }
+
+      for (const idx of [...pickedIndices].sort((a, b) => a - b)) {
+        const msg = msgs[idx];
+        const speaker = msg.role === 'user' ? 'User' : 'Assistant';
+        const snippet = String(msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+        if (snippet) lines.push(`- ${speaker}: ${snippet}`);
+      }
+
+      const block = lines.join('\n');
+      if (used + block.length + 2 > MAX_PAST_CHATS_CHARS) break;
+      blocks.push(block);
+      used += block.length + 2;
+    }
+
+    if (wantsOverview && blocks.length < 2) {
+      const overviewLines = ['[Recent Past Chats Overview]'];
+      for (const s of sessions.slice(0, 5)) {
+        const firstUser = (s.messages || []).find((m) => m.role === 'user' && m.content)?.content || '';
+        const preview = String(s.summary || firstUser).replace(/\s+/g, ' ').trim().slice(0, 140);
+        overviewLines.push(`- "${String(s.title || 'Untitled').slice(0, 60)}": ${preview}`);
+      }
+      const overviewBlock = overviewLines.join('\n');
+      if (used + overviewBlock.length + 2 <= MAX_PAST_CHATS_CHARS) {
+        blocks.push(overviewBlock);
+      }
+    }
+
+    if (!blocks.length) return '';
+    const output = blocks.join('\n\n');
+    console.log(
+      `[LLM PastChats] user=${uid} matched=${top.length} chars=${output.length} tokens=${tokens.join(',')}`
+    );
+    return output;
+  } catch (err) {
+    console.warn(`[LLM PastChats] skipped for user=${uid}:`, err?.message || err);
+    return '';
   }
 }
 

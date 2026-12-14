@@ -37,6 +37,11 @@ If the request is clear, answer directly without the block.`;
 const MEDIA_RULE =
   'MEDIA LIMITATION: You cannot generate images or videos. If asked, politely say it is not supported and offer text-based help instead.';
 
+const MATH_FORMATTING_RULE =
+  'MATH & PROBLEM-SOLVING FORMATTING: Never output raw LaTeX syntax (no \\frac, \\left, \\right, \\text, \\[, \\], \\(, \\), or $$). ' +
+  'Write all math in clean, readable plain text / Unicode (e.g. 1/2, 3/5, ×, ÷, √, ², ³, θ, π, °, ⇒, ≈). ' +
+  'Whenever the user asks to solve a math or problem-solving question, always show a clear step-by-step explanation of how the answer is obtained.';
+
 function languageDirective(language, detected) {
   const sel = String(language || '').trim();
   if (sel && !['english', 'auto-detect', 'auto'].includes(sel.toLowerCase())) {
@@ -143,6 +148,7 @@ export function buildSystemInstruction({
   }
   if (!hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
   parts.push(MEDIA_RULE);
+  parts.push(MATH_FORMATTING_RULE);
   parts.push(languageDirective(language, detectedLanguage));
   return parts.join('\n\n');
 }

@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import axios from 'axios';
 import { OAuth2Client } from 'google-auth-library';
 import User from '../models/User.js';
+import ChatSession from '../models/ChatSession.js';
 import { env } from '../config/env.js';
 import { verifyToken } from '../middleware/auth.js';
 import { signToken } from '../utils/jwt.js';
@@ -24,6 +25,22 @@ import {
 const router = Router();
 const fail = (res, status, error) => res.status(status).json({ error, message: error });
 
+/** Links any guest chat sessions from this device fingerprint to the newly logged-in user. */
+async function linkGuestSessionsToUser(user, req) {
+  try {
+    const fp = String(req.headers['x-device-fingerprint'] || '').trim();
+    if (!fp) return;
+    const guestId = `guest_${fp}`;
+    const sessions = await ChatSession.find({ guestId, userId: null }).select('_id');
+    if (!sessions.length) return;
+    const ids = sessions.map((s) => s._id);
+    await ChatSession.updateMany({ _id: { $in: ids } }, { $set: { userId: user._id } });
+    await User.updateOne({ _id: user._id }, { $addToSet: { chatSessions: { $each: ids } } });
+  } catch {
+    /* non-fatal */
+  }
+}
+
 /* ---------- POST /signup ---------- */
 router.post('/signup', async (req, res) => {
   try {
@@ -39,6 +56,7 @@ router.post('/signup', async (req, res) => {
     const hashed = await bcrypt.hash(password, await bcrypt.genSalt(10));
     const user = await User.create({ name, email, password: hashed, isVerified: true });
     await recordDeviceAndNotify(user, req, { isSignup: true });
+    await linkGuestSessionsToUser(user, req);
     const token = signToken(user);
     void welcomeEmail(name, email).catch(() => {});
 
@@ -74,6 +92,7 @@ router.post('/login', async (req, res) => {
     const token = signToken(user);
     user.lastLogin = new Date();
     await recordDeviceAndNotify(user, req); // saves lastLogin too
+    await linkGuestSessionsToUser(user, req);
 
     res.status(200).json({
       id: user._id,
@@ -147,6 +166,7 @@ router.post('/google', async (req, res) => {
     const token = signToken(user);
     user.lastLogin = new Date();
     await recordDeviceAndNotify(user, req, { isSignup: isNew });
+    await linkGuestSessionsToUser(user, req);
     if (isNew) void welcomeEmail(user.name, user.email).catch(() => {});
 
     res.status(200).json({

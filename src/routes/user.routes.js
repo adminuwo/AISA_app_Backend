@@ -102,6 +102,87 @@ router.delete('/me', async (req, res) => {
   }
 });
 
+/* GET /ai-profile */
+router.get('/ai-profile', async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('name email userProfile personalizations').lean();
+    if (!user) return msg(res, 404, 'User not found');
+    const p = user.userProfile || {};
+    res.json({
+      userId: String(user._id),
+      fullName: user.name || '',
+      email: user.email || '',
+      roles: Array.isArray(p.roles) ? p.roles : [],
+      customRole: p.customRole || '',
+      interests: Array.isArray(p.interests) ? p.interests : [],
+      customInterests: p.customInterests || '',
+      primaryGoals: Array.isArray(p.primaryGoals) ? p.primaryGoals : [],
+      aboutUser: p.aboutUser || '',
+      onboardingCompleted: Boolean(p.onboardingCompleted || user.personalizations?.onboardingCompleted),
+      onboardingSnoozed: Boolean(p.onboardingSnoozed || user.personalizations?.onboardingSnoozed),
+      chatsSinceOnboardingSkip: Number(p.chatsSinceOnboardingSkip ?? user.personalizations?.chatsSinceOnboardingSkip ?? 0),
+      profileUpdatedAt: p.profileUpdatedAt || null,
+    });
+  } catch (err) {
+    console.error('[user.ai-profile.get]', err);
+    msg(res, 500, 'Failed to load AI profile');
+  }
+});
+
+/* PUT /ai-profile */
+router.put('/ai-profile', async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return msg(res, 404, 'User not found');
+    const b = req.body || {};
+
+    const cleanArr = (arr) =>
+      Array.isArray(arr)
+        ? [...new Set(arr.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 20)
+        : undefined;
+
+    const current = user.userProfile?.toObject ? user.userProfile.toObject() : { ...(user.userProfile || {}) };
+    const next = {
+      ...current,
+      ...(cleanArr(b.roles) !== undefined ? { roles: cleanArr(b.roles) } : {}),
+      ...(typeof b.customRole === 'string' ? { customRole: b.customRole.trim().slice(0, 200) } : {}),
+      ...(cleanArr(b.interests) !== undefined ? { interests: cleanArr(b.interests) } : {}),
+      ...(typeof b.customInterests === 'string' ? { customInterests: b.customInterests.trim().slice(0, 200) } : {}),
+      ...(cleanArr(b.primaryGoals) !== undefined ? { primaryGoals: cleanArr(b.primaryGoals) } : {}),
+      ...(typeof b.aboutUser === 'string' ? { aboutUser: b.aboutUser.trim().slice(0, 1500) } : {}),
+      ...(typeof b.onboardingCompleted === 'boolean' ? { onboardingCompleted: b.onboardingCompleted } : {}),
+      ...(typeof b.onboardingSnoozed === 'boolean' ? { onboardingSnoozed: b.onboardingSnoozed } : {}),
+      ...(typeof b.chatsSinceOnboardingSkip === 'number'
+        ? { chatsSinceOnboardingSkip: Math.max(0, Math.floor(b.chatsSinceOnboardingSkip)) }
+        : {}),
+      profileUpdatedAt: new Date(),
+    };
+
+    user.userProfile = next;
+    user.personalizations = {
+      ...(user.personalizations || {}),
+      onboardingCompleted: Boolean(next.onboardingCompleted),
+      onboardingSnoozed: Boolean(next.onboardingSnoozed),
+      chatsSinceOnboardingSkip: Number(next.chatsSinceOnboardingSkip || 0),
+      onboardingProfile: {
+        roles: next.roles || [],
+        customRole: next.customRole || '',
+        useCases: next.interests || [],
+        customUseCase: next.customInterests || '',
+        aboutMe: next.aboutUser || '',
+      },
+    };
+    user.markModified('userProfile');
+    user.markModified('personalizations');
+    await user.save();
+
+    res.json({ success: true, userProfile: user.userProfile, personalizations: user.personalizations });
+  } catch (err) {
+    console.error('[user.ai-profile.put]', err);
+    msg(res, 500, 'Failed to save AI profile');
+  }
+});
+
 /* PUT /personalizations  { personalizations } */
 router.put('/personalizations', async (req, res) => {
   try {

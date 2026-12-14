@@ -77,6 +77,7 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
         language: b.language,
         detectedLanguage,
         hasFiles,
+        user: req.user,
       }),
     });
 

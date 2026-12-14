@@ -34,9 +34,52 @@ function languageDirective(language, detected) {
   return 'STRICT RESPONSE LANGUAGE: Reply in English unless the user asks otherwise.';
 }
 
-export function buildSystemInstruction({ systemInstruction, language, detectedLanguage, hasFiles }) {
+function buildUserContextBlock(user) {
+  if (!user) return '';
+  const p = user.userProfile || {};
+  const legacy = user.personalizations?.onboardingProfile || {};
+  const roles = Array.isArray(p.roles) && p.roles.length ? p.roles : Array.isArray(legacy.roles) ? legacy.roles : [];
+  const customRole = p.customRole || legacy.customRole || legacy.otherRole || '';
+  const interests =
+    Array.isArray(p.interests) && p.interests.length
+      ? p.interests
+      : Array.isArray(legacy.useCases)
+        ? legacy.useCases
+        : [];
+  const customInterests = p.customInterests || legacy.customUseCase || '';
+  const goals = Array.isArray(p.primaryGoals) ? p.primaryGoals : [];
+  const aboutUser = p.aboutUser || legacy.aboutMe || '';
+
+  const lines = [];
+  if (user.name) lines.push(`Name: ${user.name}`);
+  if (user.email) lines.push(`Email: ${user.email}`);
+  if (roles.length) lines.push(`Roles: ${roles.join(', ')}`);
+  if (customRole) lines.push(`Custom Role: ${customRole}`);
+  if (interests.length) lines.push(`Mainly Uses AISA For / Interests: ${interests.join(', ')}`);
+  if (customInterests) lines.push(`Custom Use Case / Interests: ${customInterests}`);
+  if (goals.length) lines.push(`Goals: ${goals.join(', ')}`);
+  if (aboutUser) lines.push(`About User: ${aboutUser}`);
+
+  if (!lines.length) return '';
+
+  return [
+    'USER PROFILE (authenticated user — use ONLY these verified facts):',
+    ...lines,
+    '',
+    'AI PERSONALIZATION INSTRUCTIONS:',
+    '- You are assisting an authenticated individual user.',
+    '- Use their saved profile information when relevant to personalize explanations, examples, and recommendations.',
+    '- If the user asks about themselves (e.g. their name, profession/roles, interests, or what you know about them), answer using ONLY their saved profile information above.',
+    '- If any requested personal information is missing from the profile above, clearly state that you do not have that information. Never invent or assume personal facts.',
+    '- Treat profile information as helpful context, not as restrictions — allow the user to discuss any topic freely.',
+  ].join('\n');
+}
+
+export function buildSystemInstruction({ systemInstruction, language, detectedLanguage, hasFiles, user }) {
   const base = systemInstruction || IDENTITY;
   const parts = [base];
+  const userContext = buildUserContextBlock(user);
+  if (userContext) parts.push(userContext);
   if (!hasFiles && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
   parts.push(MEDIA_RULE);
   parts.push(languageDirective(language, detectedLanguage));

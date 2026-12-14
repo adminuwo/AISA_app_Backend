@@ -1,3 +1,10 @@
+import { env } from '../config/env.js';
+import {
+  ensureAzureDelegationKey,
+  resolveStorageBlobPath,
+  signBlobUrlIfReady,
+} from './azureBlob.service.js';
+
 const DEFAULT_AVATAR = '/logo/Logo.png';
 
 function normalizeAvatarUrl(url) {
@@ -31,7 +38,11 @@ export function normalizeAgent(agent) {
     rawAvatar && typeof rawAvatar === 'object'
       ? rawAvatar
       : { url: typeof rawAvatar === 'string' ? rawAvatar : '' };
-  const url = normalizeAvatarUrl(meta.url || a.logo);
+  const rawUrl = normalizeAvatarUrl(meta.url || a.logo);
+  const blobPath = resolveStorageBlobPath(meta.storagePath, rawUrl);
+  const signedUrl = signBlobUrlIfReady(blobPath);
+  const url = signedUrl || rawUrl;
+
   return {
     ...a,
     id: String(a._id),
@@ -41,10 +52,10 @@ export function normalizeAgent(agent) {
     avatar: url,
     avatarMeta: {
       url,
-      storagePath: meta.storagePath || '',
+      storagePath: meta.storagePath || blobPath || '',
       uploadedAt: meta.uploadedAt || null,
-      signed: false,
-      signedUrlExpiresInSeconds: null,
+      signed: Boolean(signedUrl),
+      signedUrlExpiresInSeconds: signedUrl ? env.AZURE_BLOB_SIGNED_URL_TTL_SECONDS : null,
     },
     status: normalizeStatus(a.status),
     reviewStatus: normalizeReview(a.reviewStatus),
@@ -52,5 +63,15 @@ export function normalizeAgent(agent) {
     rating: Number(a.rating) || 0,
     usageCount: Number(a.usageCount) || 0,
   };
+}
+
+export async function normalizeAgents(agents) {
+  await ensureAzureDelegationKey();
+  return (agents || []).map(normalizeAgent);
+}
+
+export async function normalizeAgentWithSas(agent) {
+  await ensureAzureDelegationKey();
+  return normalizeAgent(agent);
 }
 

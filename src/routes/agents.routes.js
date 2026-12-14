@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import Agent from '../models/Agent.js';
+import { connectMarketplaceDB, isMarketplaceDbReady } from '../config/db.js';
 import User, { sanitizeUserObject, USER_SAFE_SELECT } from '../models/User.js';
 import Transaction from '../models/Transaction.js';
 import Notification from '../models/Notification.js';
@@ -80,9 +81,25 @@ const parseLimit = (v) => {
 };
 const SORT = { createdAt: -1, _id: -1 };
 
+async function ensureMarketplaceDb() {
+  if (!isMarketplaceDbReady()) {
+    await connectMarketplaceDB();
+  }
+}
+
+async function resolveUserAgents(agentIds) {
+  const ids = (agentIds || []).map(String).filter(Boolean);
+  if (ids.length === 0) return [];
+  await ensureMarketplaceDb();
+  const found = await Agent.find({ _id: { $in: ids }, isDeleted: { $ne: true } }).lean();
+  const byId = new Map(found.map((a) => [String(a._id), a]));
+  return ids.map((id) => byId.get(id)).filter(Boolean).map(normalizeAgent);
+}
+
 /* GET /api/agents */
 router.get('/', async (req, res, next) => {
   try {
+    await ensureMarketplaceDb();
     const limit = parseLimit(req.query.limit);
     let q = Agent.find(buildAgentFilter({ featured: req.query.featured })).sort(SORT).maxTimeMS(8000);
     if (limit) q = q.limit(limit);
@@ -96,6 +113,7 @@ router.get('/', async (req, res, next) => {
 /* GET /api/agents/marketplace */
 router.get('/marketplace', async (req, res) => {
   try {
+    await ensureMarketplaceDb();
     const all = req.query.all === 'true';
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = all ? parseLimit(req.query.limit) || 200 : Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 100);
@@ -127,9 +145,10 @@ router.get('/marketplace', async (req, res) => {
 /* GET /api/agents/me */
 router.get('/me', verifyToken, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).populate('agents');
+    const user = await User.findById(req.user.id).select('agents').lean();
     if (!user) return err(res, 404, 'User Not Found');
-    res.json((user.agents || []).filter(Boolean).filter((a) => !a.isDeleted).map(normalizeAgent));
+    const agents = await resolveUserAgents(user.agents);
+    res.json(agents);
   } catch {
     err(res, 500, 'Server error');
   }
@@ -145,10 +164,7 @@ router.post('/get_my_agents', verifyToken, async (req, res) => {
 
     const user = await User.findById(targetId).select(USER_SAFE_SELECT).lean();
     if (!user) return err(res, 404, 'User Not Found');
-    const ids = (user.agents || []).map(String);
-    const found = await Agent.find({ _id: { $in: ids }, isDeleted: { $ne: true } }).lean();
-    const byId = new Map(found.map((a) => [String(a._id), a]));
-    const agents = ids.map((id) => byId.get(id)).filter(Boolean).map(normalizeAgent);
+    const agents = await resolveUserAgents(user.agents);
     res.json({ ...user, agents });
   } catch (e) {
     err(res, 500, 'Failed to fetch user agents', { details: e.message });
@@ -163,6 +179,7 @@ router.post('/buy/:id', verifyToken, async (req, res) => {
       return err(res, 403, 'Access denied: cannot subscribe another user');
     }
     if (!isValidId(userId) || !isValidId(req.params.id)) return err(res, 400, 'Invalid user or agent id');
+    await ensureMarketplaceDb();
 
     const [user, agent] = await Promise.all([
       User.findById(userId),
@@ -219,6 +236,7 @@ router.post('/buy/:id', verifyToken, async (req, res) => {
 router.get('/:id/details', verifyToken, async (req, res) => {
   try {
     if (!isValidId(req.params.id)) return err(res, 404, 'Agent not found');
+    await ensureMarketplaceDb();
     const agent = await Agent.findById(req.params.id).lean();
     if (!agent) return err(res, 404, 'Agent not found');
     const buyers = await Transaction.distinct('buyerId', { agentId: agent._id });
@@ -243,6 +261,7 @@ router.get('/:id/details', verifyToken, async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     if (!isValidId(req.params.id)) return err(res, 404, 'Agent not found');
+    await ensureMarketplaceDb();
     const agent = await Agent.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).lean();
     if (!agent) return err(res, 404, 'Agent not found');
     res.json(normalizeAgent(agent));

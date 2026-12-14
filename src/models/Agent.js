@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { marketplaceConn } from '../config/db.js';
 
 const s = (def = '') => ({ type: String, default: def });
 
@@ -70,5 +71,6 @@ const agentSchema = new mongoose.Schema(
   { timestamps: true, strict: false }
 );
 
-export default mongoose.models.Agent || mongoose.model('Agent', agentSchema, 'agents');
+const targetConn = marketplaceConn || mongoose;
+export default targetConn.models.Agent || targetConn.model('Agent', agentSchema, 'agents');
 

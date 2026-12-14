@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import Notification from '../models/Notification.js';
 import Transaction from '../models/Transaction.js';
+import Agent from '../models/Agent.js';
+import { connectMarketplaceDB, isMarketplaceDbReady } from '../config/db.js';
 import { verifyToken } from '../middleware/auth.js';
 import { isValidId } from '../utils/helpers.js';
 
@@ -13,14 +15,22 @@ const SUBSCRIPTION_DAYS = 30;
 /** Lazily creates "expiring soon" notices for subscriptions ending within 48h. */
 async function createExpiryNotices(userId) {
   try {
-    const txs = await Transaction.find({ buyerId: userId, status: 'Success' }).populate('agentId', 'agentName');
+    const txs = await Transaction.find({ buyerId: userId, status: 'Success' }).lean();
+    const agentIds = [...new Set(txs.map((t) => t.agentId).filter(Boolean).map(String))];
+    if (!agentIds.length) return;
+    if (!isMarketplaceDbReady()) await connectMarketplaceDB();
+    const agents = await Agent.find({ _id: { $in: agentIds } }).select('agentName').lean();
+    const agentNameById = new Map(agents.map((a) => [String(a._id), a.agentName]));
+
     const now = Date.now();
     for (const tx of txs) {
+      const agentId = tx.agentId ? String(tx.agentId) : null;
+      const agentName = agentId ? agentNameById.get(agentId) : null;
       const expiry = new Date(tx.createdAt).getTime() + SUBSCRIPTION_DAYS * DAY;
-      if (!(expiry > now && expiry <= now + 2 * DAY) || !tx.agentId) continue;
+      if (!(expiry > now && expiry <= now + 2 * DAY) || !agentId || !agentName) continue;
       const exists = await Notification.exists({
         userId,
-        targetId: tx.agentId._id,
+        targetId: tx.agentId,
         title: 'Subscription Expiring Soon',
         createdAt: { $gt: new Date(now - 2 * DAY) },
       });
@@ -28,10 +38,10 @@ async function createExpiryNotices(userId) {
         await Notification.create({
           userId,
           title: 'Subscription Expiring Soon',
-          message: `Reminder: Your subscription for '${tx.agentId.agentName}' expires in less than 2 days.`,
+          message: `Reminder: Your subscription for '${agentName}' expires in less than 2 days.`,
           type: 'warning',
           role: 'user',
-          targetId: tx.agentId._id,
+          targetId: tx.agentId,
         });
       }
     }

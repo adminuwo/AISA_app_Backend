@@ -15,7 +15,7 @@ const MAX_SUMMARY_INPUT_CHARS = 24000;
 const MAX_USER_MEMORIES = 50;
 const MAX_MEMORY_CHARS = 300;
 const MAX_MEMORY_PROMPT_CHARS = 4000;
-const MAX_PAST_CHATS_SCAN = 25;
+const MAX_PAST_CHATS_SCAN = 50;
 const MAX_PAST_CHATS_RESULTS = 4;
 const MAX_PAST_CHATS_CHARS = 4500;
 const summarizingSessions = new Set();
@@ -36,7 +36,7 @@ const PAST_CHAT_OVERVIEW_RE =
   /\b(previous chats?|past chats?|other chats?|last chat|earlier chat|chat history|what did we (talk|discuss)|remember from (earlier|before|last))\b/i;
 
 const MEMORY_TRIGGER_RE =
-  /\b(remember|don'?t forget|do not forget|save this|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh|mera naam|mera project|mera budget|meri company|bhoolna mat)\b/i;
+  /\b(remember|don'?t forget|do not forget|save this|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|i know\b|i use\b|i build\b|i want to build|i code in|i develop\b|i specialize|experienced in|familiar with|my skills?|my app|my website|my platform|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh|mera naam|mera project|mera budget|meri company|bhoolna mat|mujhe .+ aata)\b/i;
 
 /* ---------------- Prompt construction ---------------- */
 
@@ -47,7 +47,9 @@ const IDENTITY =
   'Never claim to be created by another AI company and never promote competing assistants.';
 
 const CLARIFYING_RULE = `
-CLARIFYING QUESTIONS: If the user's request is vague and you genuinely need details to help well, write ONE short friendly sentence and then output 2-3 questions inside this block (no markdown list duplicate of the questions):
+CLARIFYING QUESTIONS: If the user's request is vague and you genuinely need details to help well:
+- First give a brief, helpful personalized starting point in 1-2 friendly sentences using any relevant SAVED USER MEMORIES or PAST CHATS (for example, if they already know a tech stack, skill, or project detail, explicitly mention it and how it applies before asking follow-up questions).
+- Then output 2-3 short questions inside this block (no markdown list duplicate of the questions):
 <aisa_clarify>{"questions":[{"id":"q1","question":"...","options":["...","..."]}]}</aisa_clarify>
 If the request is clear, answer directly without the block.`;
 
@@ -136,7 +138,7 @@ function buildSavedMemoriesBlock(user) {
   items.reverse();
 
   return [
-    'SAVED USER MEMORIES (verified facts remembered across previous chats — use these naturally whenever relevant, even in a brand-new chat):',
+    'SAVED USER MEMORIES (verified facts remembered across previous chats — proactively use these naturally to tailor recommendations, advice, and examples to the user\'s known skills, stack, projects, and preferences, even in a brand-new chat):',
     ...items,
   ].join('\n');
 }
@@ -453,7 +455,7 @@ export async function extractAndSaveMemories(userId, userMessage) {
               'You extract durable long-term user memories for an AI assistant.',
               'Return ONLY valid JSON: {"add":[{"content":"...","category":"personal|project|work|preference|general"}],"removeIds":["mem_..."]}.',
               'Rules:',
-              '- ONLY add concrete, reusable facts the user explicitly stated about themselves, their projects, codes, budgets, roles, goals, or preferences, or explicitly asked to remember.',
+              '- ONLY add concrete, reusable facts the user explicitly stated about themselves, their skills/tech stack (e.g. "I know MERN" -> "User knows the MERN stack"), projects, codes, budgets, roles, goals, or preferences, or explicitly asked to remember.',
               '- Write each fact concisely (1 short sentence, max 200 chars, e.g. "User\'s secret project code is APOLLO-99"). Split distinct facts or keep closely related ones clear and complete.',
               '- Ignore pure questions, temporary one-off tasks, or facts already stored in Existing Memories.',
               '- If the user updates an existing memory value (for example, changing a budget from ₹50,000 to ₹90,000), include the old memory id in removeIds and add ONE updated memory that clearly states both the current value and the previous value (e.g. "User\'s budget is ₹90,000 (previously ₹50,000)").',

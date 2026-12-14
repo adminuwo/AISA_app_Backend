@@ -30,6 +30,11 @@ export const env = {
   CLOUDINARY_CLOUD_NAME: clean(process.env.CLOUDINARY_CLOUD_NAME) || '',
   CLOUDINARY_API_KEY: clean(process.env.CLOUDINARY_API_KEY) || '',
   CLOUDINARY_API_SECRET: clean(process.env.CLOUDINARY_API_SECRET) || '',
+  AZURE_STORAGE_ACCOUNT_NAME: clean(process.env.AZURE_STORAGE_ACCOUNT_NAME) || '',
+  AZURE_STORAGE_CONTAINER_NAME: clean(process.env.AZURE_STORAGE_CONTAINER_NAME) || 'aisa-objects',
+  AZURE_BLOB_ENABLED: String(process.env.AZURE_BLOB_ENABLED || '').toLowerCase() !== 'false' && Boolean(clean(process.env.AZURE_STORAGE_ACCOUNT_NAME)),
+  AZURE_BLOB_SIGNED_URL_ENABLED: String(process.env.AZURE_BLOB_SIGNED_URL_ENABLED || '').toLowerCase() !== 'false',
+  AZURE_BLOB_SIGNED_URL_TTL_SECONDS: Math.max(Number.parseInt(process.env.AZURE_BLOB_SIGNED_URL_TTL_SECONDS || '3600', 10) || 3600, 60),
 };
 
 export const isProd = env.NODE_ENV === 'production';

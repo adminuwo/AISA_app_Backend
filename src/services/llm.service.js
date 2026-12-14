@@ -3,6 +3,8 @@ import { env } from '../config/env.js';
 import { AppError } from '../utils/AppError.js';
 
 const MAX_DOC_CHARS = 24000;
+const MAX_HISTORY_CHARS = 48000;
+const MAX_OUTPUT_TOKENS = 4096;
 
 /* ---------------- Prompt construction ---------------- */
 
@@ -129,6 +131,36 @@ async function documentToText(doc) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Keeps the newest history messages within a character budget (~12K tokens)
+ * so long threads stay fast, predictable, and well inside the model window.
+ */
+function applyHistoryBudget(history, maxChars = MAX_HISTORY_CHARS) {
+  const items = toArray(history)
+    .map((m) => ({
+      role: m?.role === 'user' ? 'user' : 'assistant',
+      content: String(m?.content ?? m?.text ?? '').trim(),
+    }))
+    .filter((m) => m.content.length > 0);
+
+  const selected = [];
+  let usedChars = 0;
+
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (usedChars + item.content.length > maxChars) {
+      if (selected.length === 0) {
+        selected.push({ role: item.role, content: item.content.slice(-maxChars) });
+      }
+      break;
+    }
+    selected.push(item);
+    usedChars += item.content.length;
+  }
+
+  return selected.reverse();
+}
+
+/**
  * @returns {Promise<string>} assistant reply
  */
 export async function generateReply({ content, history = [], systemInstruction, images, documents }) {
@@ -136,12 +168,9 @@ export async function generateReply({ content, history = [], systemInstruction, 
     throw new AppError('AI service is not configured (OPENAI_API_KEY missing).', 503);
   }
 
-  const messages = [{ role: 'system', content: systemInstruction }];
-  for (const m of toArray(history)) {
-    const text = String(m?.content ?? m?.text ?? '').trim();
-    if (!text) continue;
-    messages.push({ role: m.role === 'user' ? 'user' : 'assistant', content: text });
-  }
+  const rawHistory = toArray(history);
+  const budgetedHistory = applyHistoryBudget(rawHistory);
+  const messages = [{ role: 'system', content: systemInstruction }, ...budgetedHistory];
 
   let userText = String(content || '');
   for (const d of toArray(documents)) {
@@ -170,7 +199,7 @@ export async function generateReply({ content, history = [], systemInstruction, 
     try {
       const { data } = await axios.post(
         'https://api.openai.com/v1/chat/completions',
-        { model: env.OPENAI_MODEL, messages },
+        { model: env.OPENAI_MODEL, messages, max_tokens: MAX_OUTPUT_TOKENS },
         {
           headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` },
           timeout: 60000,
@@ -178,6 +207,12 @@ export async function generateReply({ content, history = [], systemInstruction, 
       );
       const reply = data?.choices?.[0]?.message?.content;
       if (!reply) throw new Error('Empty response from AI provider');
+      if (data?.usage) {
+        const { prompt_tokens, completion_tokens, total_tokens } = data.usage;
+        console.log(
+          `[LLM] model=${env.OPENAI_MODEL} history=${budgetedHistory.length}/${rawHistory.length} prompt_tokens=${prompt_tokens} completion_tokens=${completion_tokens} total_tokens=${total_tokens}`
+        );
+      }
       return reply;
     } catch (err) {
       lastErr = err;

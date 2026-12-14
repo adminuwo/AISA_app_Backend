@@ -2,6 +2,7 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import ChatSession from '../models/ChatSession.js';
+import GuestUsage from '../models/GuestUsage.js';
 import User from '../models/User.js';
 import { env } from '../config/env.js';
 import { optionalVerifyToken, verifyToken } from '../middleware/auth.js';
@@ -65,6 +66,40 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     const hasFiles = Boolean(
       (Array.isArray(images) ? images.length : images) || (Array.isArray(documents) ? documents.length : documents)
     );
+
+    // Enforce guest & free-plan limits
+    const guestFp = String(req.headers['x-device-fingerprint'] || req.ip || 'anon').trim();
+    if (!req.user) {
+      if (hasFiles) {
+        return res.status(403).json({
+          error: 'GUEST_MEDIA_NOT_ALLOWED',
+          message: 'Please log in or create an account to upload media.',
+        });
+      }
+      const g = await GuestUsage.findOne({ fingerprint: guestFp }).lean();
+      if ((g?.chatCount || 0) >= 4) {
+        return res.status(403).json({
+          error: 'GUEST_CHAT_LIMIT_REACHED',
+          message: 'You have used your 4 free guest chats. Please log in or create an account to continue.',
+        });
+      }
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      const chatCount = req.user.usage?.chatCount || 0;
+      const mediaCount = req.user.usage?.mediaUploadCount || 0;
+      if (chatCount >= 15) {
+        return res.status(403).json({
+          error: 'FREE_CHAT_LIMIT_REACHED',
+          message: 'You have reached your 15 free chat limit. Please upgrade your plan to continue.',
+        });
+      }
+      if (hasFiles && mediaCount >= 4) {
+        return res.status(403).json({
+          error: 'FREE_MEDIA_LIMIT_REACHED',
+          message: 'You have reached your 4 free media upload limit. Please upgrade your plan to upload more.',
+        });
+      }
+    }
+
     const detectedLanguage = detectLanguage(content);
 
     const reply = await generateReply({
@@ -80,6 +115,19 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
         user: req.user,
       }),
     });
+
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
 
     res.json({
       reply: postProcessReply(reply),
@@ -110,6 +158,19 @@ router.get('/', optionalVerifyToken, async (req, res, next) => {
 router.get('/lock-pin/status', verifyToken, async (req, res, next) => {
   try {
     const u = await User.findById(req.user.id).select('+chatLockPinHash');
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({ hasPin: Boolean(u?.chatLockPinHash) });
   } catch (e) {
     next(e);
@@ -125,6 +186,19 @@ router.post('/lock-pin/setup', verifyToken, async (req, res, next) => {
     const hash = await bcrypt.hash(pin, await bcrypt.genSalt(10));
     const u = await User.findByIdAndUpdate(req.user.id, { chatLockPinHash: hash });
     if (!u) return err(res, 404, 'User account not found.');
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({ success: true, hasPin: true });
   } catch (e) {
     next(e);
@@ -138,6 +212,19 @@ router.post('/lock-pin/verify', verifyToken, async (req, res, next) => {
     const u = await User.findById(req.user.id).select('+chatLockPinHash');
     if (!u?.chatLockPinHash) return err(res, 400, 'No chat lock PIN has been created yet.');
     if (!(await bcrypt.compare(pin, u.chatLockPinHash))) return err(res, 401, 'Incorrect 4-digit PIN. Please try again.');
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({ success: true, verified: true });
   } catch (e) {
     next(e);
@@ -228,6 +315,19 @@ router.post('/shared/:shareId/continue', verifyToken, async (req, res, next) => 
       lastModified: now,
     });
     await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: fork._id } });
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({ success: true, sessionId: fork.sessionId, title: fork.title, messages: fork.messages, forked: true });
   } catch (e) {
     next(e);
@@ -275,6 +375,19 @@ router.post('/:sessionId/share', optionalVerifyToken, async (req, res, next) => 
 
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol).split(',')[0].trim();
     const base = env.PUBLIC_BASE_URL || `${proto}://${req.get('host')}`;
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({
       success: true,
       sessionId: session.sessionId,
@@ -363,6 +476,19 @@ router.delete('/:sessionId/message/:messageId', optionalVerifyToken, async (req,
     if (next_ && next_.role === 'model' && next_.id) ids.push(next_.id);
 
     await ChatSession.updateOne({ _id: session._id }, { $pull: { messages: { id: { $in: ids } } } });
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({ success: true, removedCount: ids.length });
   } catch (e) {
     next(e);
@@ -423,6 +549,19 @@ router.patch('/:sessionId/meta', optionalVerifyToken, async (req, res, next) => 
       { new: true }
     );
     if (!session) return err(res, 404, 'Session not found or access denied');
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({ success: true, session });
   } catch (e) {
     next(e);
@@ -441,6 +580,19 @@ router.delete('/:sessionId', optionalVerifyToken, async (req, res, next) => {
     }
     await ChatSession.deleteOne({ _id: session._id });
     if (req.user) await User.findByIdAndUpdate(req.user.id, { $pull: { chatSessions: session._id } });
+    if (!req.user) {
+      await GuestUsage.updateOne(
+        { fingerprint: guestFp },
+        { $inc: { chatCount: 1 } },
+        { upsert: true }
+      );
+    } else if (!req.user.plan || req.user.plan === 'free') {
+      await User.updateOne(
+        { _id: req.user.id },
+        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
+      );
+    }
+
     res.json({ message: 'History cleared' });
   } catch (e) {
     next(e);

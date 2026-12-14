@@ -57,6 +57,11 @@ const userSchema = new mongoose.Schema(
       },
     },
     personalizations: { type: mongoose.Schema.Types.Mixed, default: {} },
+    plan: { type: String, default: 'free' },
+    usage: {
+      chatCount: { type: Number, default: 0 },
+      mediaUploadCount: { type: Number, default: 0 },
+    },
     userProfile: {
       roles: { type: [String], default: [] },
       customRole: { type: String, trim: true, default: '' },
@@ -72,6 +77,7 @@ const userSchema = new mongoose.Schema(
     expoPushTokens: { type: [String], default: [] },
     knownDevices: [knownDeviceSchema],
     lastLogin: Date,
+    passwordChangedAt: Date,
     chatLockPinHash: { type: String, select: false },
   },
   { timestamps: true, minimize: false }

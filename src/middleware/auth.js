@@ -34,6 +34,13 @@ async function authenticate(req) {
   if (!user) return { status: 401, message: 'User not found' };
   if (user.isBlocked) return { status: 403, message: 'Your account has been blocked. Contact support.' };
 
+  if (user.passwordChangedAt && decoded.iat) {
+    const changedMs = new Date(user.passwordChangedAt).getTime();
+    if (decoded.iat * 1000 < changedMs - 1000) {
+      return { status: 401, message: 'Password was changed. Please log in again.' };
+    }
+  }
+
   const fp = String(req.headers['x-device-fingerprint'] || '').trim();
   if (fp) {
     const device = user.knownDevices.find((d) => d.fingerprint === fp);

@@ -124,7 +124,8 @@ router.post('/google', async (req, res) => {
     if (!email) return fail(res, 400, 'Missing valid Google token or email');
 
     email = normEmail(email);
-    name = String(name || '').trim() || email.split('@')[0] || 'User';
+    const googleName = String(name || '').trim();
+    name = googleName || email.split('@')[0] || 'User';
 
     let user = await User.findOne({ email });
     let isNew = false;
@@ -139,6 +140,7 @@ router.post('/google', async (req, res) => {
       });
     } else {
       if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
+      if (googleName) user.name = googleName;
       if (picture && (!user.avatar || user.avatar === '/User.jpeg')) user.avatar = picture;
     }
 
@@ -282,6 +284,12 @@ router.post('/verify-reset-otp', async (req, res) => {
     if (!user) return fail(res, 400, 'Invalid or expired OTP');
 
     user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
+    user.passwordChangedAt = new Date();
+    user.knownDevices.forEach((d) => {
+      d.isActive = false;
+      d.loggedOutAt = user.passwordChangedAt;
+    });
+    user.markModified('knownDevices');
     user.resetPasswordOTP = undefined;
     user.resetPasswordOTPExpires = undefined;
     await user.save();
@@ -308,6 +316,12 @@ router.post('/reset-password/:token', async (req, res) => {
     if (password.length < 6) return fail(res, 400, 'Password must be at least 6 characters');
 
     user.password = await bcrypt.hash(password, await bcrypt.genSalt(10));
+    user.passwordChangedAt = new Date();
+    user.knownDevices.forEach((d) => {
+      d.isActive = false;
+      d.loggedOutAt = user.passwordChangedAt;
+    });
+    user.markModified('knownDevices');
     user.resetPasswordToken = undefined;
     user.resetPasswordExpires = undefined;
     await user.save();
@@ -340,6 +354,12 @@ router.post('/change-password', verifyToken, async (req, res) => {
     }
 
     user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
+    user.passwordChangedAt = new Date();
+    user.knownDevices.forEach((d) => {
+      d.isActive = false;
+      d.loggedOutAt = user.passwordChangedAt;
+    });
+    user.markModified('knownDevices');
     await user.save();
     void sendPasswordResetSuccessEmail(user.email, user.name).catch(() => {});
     res.json({ message: 'Password changed successfully' });

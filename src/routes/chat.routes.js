@@ -219,7 +219,7 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
       history: resolvedHistory,
       images,
       extractedDocs,
-      systemInstruction: buildSystemInstruction({
+      systemInstruction: await buildSystemInstruction({
         systemInstruction: b.systemInstruction,
         language: b.language,
         detectedLanguage,

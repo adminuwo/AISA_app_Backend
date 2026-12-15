@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import axios from 'axios';
+import Agent from '../models/Agent.js';
 import { env } from '../config/env.js';
 import ChatSession from '../models/ChatSession.js';
 import User from '../models/User.js';
@@ -36,7 +37,7 @@ const PAST_CHAT_OVERVIEW_RE =
   /\b(previous chats?|past chats?|other chats?|last chat|earlier chat|chat history|what did we (talk|discuss)|remember from (earlier|before|last))\b/i;
 
 const MEMORY_TRIGGER_RE =
-  /\b(remember|don'?t forget|do not forget|save this|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|i know\b|i use\b|i build\b|i want to build|i code in|i develop\b|i specialize|experienced in|familiar with|my skills?|my app|my website|my platform|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh|mera naam|mera project|mera budget|meri company|bhoolna mat|mujhe .+ aata)\b/i;
+  /\b(remember|don'?t forget|do not forget|save this|save\s*k[ae]?r(?:\s*ke)?\s*rakh\w*|save\s*kar\w*|save\s*rakh\w*|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|i know\b|i use\b|i build\b|i want to build|i code in|i develop\b|i specialize|experienced in|familiar with|my skills?|my app|my website|my platform|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh\w*|mera naam|mera project|mera budget|meri company|bhoolna mat|mujhe .+ aata)\b/i;
 
 /* ---------------- Prompt construction ---------------- */
 
@@ -143,7 +144,33 @@ function buildSavedMemoriesBlock(user) {
   ].join('\n');
 }
 
-export function buildSystemInstruction({
+const FOLLOW_UP_SUGGESTIONS_RULE =
+  'FOLLOW-UP SUGGESTIONS: At the very end of your reply (unless you are already outputting <aisa_clarify>), output 2 or 3 short, relevant follow-up questions or next-step prompts in the user\'s language inside: <aisa_suggestions>["Question 1?", "Question 2?", "Question 3?"]</aisa_suggestions>.';
+
+let cachedAgentsText = '';
+let cachedAgentsAt = 0;
+
+async function getMarketplaceAgentsSummary() {
+  if (cachedAgentsText && Date.now() - cachedAgentsAt < 60_000) return cachedAgentsText;
+  try {
+    const list = await Agent.find({ isDeleted: { $ne: true }, visibility: { $ne: 'private' } })
+      .select('agentName category status reviewStatus description')
+      .limit(60)
+      .lean();
+    if (!list.length) return '';
+    cachedAgentsText =
+      'AI-MALL MARKETPLACE AGENTS (suggest relevant ones when helpful with a markdown link [Agent Name](/marketplace); if status is Coming Soon or category is Upcoming, mention it is Coming Soon):\n' +
+      list
+        .map((a) => `- ${a.agentName} [${a.category || 'General'} | ${a.status || 'Live'}]: ${String(a.description || '').slice(0, 80)}`)
+        .join('\n');
+    cachedAgentsAt = Date.now();
+    return cachedAgentsText;
+  } catch {
+    return cachedAgentsText;
+  }
+}
+
+export async function buildSystemInstruction({
   systemInstruction,
   language,
   detectedLanguage,
@@ -159,6 +186,9 @@ export function buildSystemInstruction({
   if (userContext) parts.push(userContext);
   const memoriesBlock = buildSavedMemoriesBlock(user);
   if (memoriesBlock) parts.push(memoriesBlock);
+  const agentsSummary = await getMarketplaceAgentsSummary();
+  if (agentsSummary) parts.push(agentsSummary);
+  parts.push(FOLLOW_UP_SUGGESTIONS_RULE);
   if (pastChatsContext && String(pastChatsContext).trim()) {
     parts.push(
       `RELEVANT EXCERPTS FROM USER'S OTHER PAST CHATS (verified history from the user's other unlocked chats — use these accurately alongside Saved User Memories, including when a past chat shows an earlier value before a newer update):\n${String(pastChatsContext).trim()}`

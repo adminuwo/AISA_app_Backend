@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import axios from 'axios';
+import Agent from '../models/Agent.js';
 import { env } from '../config/env.js';
 import ChatSession from '../models/ChatSession.js';
 import User from '../models/User.js';
@@ -143,7 +144,33 @@ function buildSavedMemoriesBlock(user) {
   ].join('\n');
 }
 
-export function buildSystemInstruction({
+const FOLLOW_UP_SUGGESTIONS_RULE =
+  'FOLLOW-UP SUGGESTIONS: At the very end of your reply (unless you are already outputting <aisa_clarify>), output 2 or 3 short, relevant follow-up questions or next-step prompts in the user\'s language inside: <aisa_suggestions>["Question 1?", "Question 2?", "Question 3?"]</aisa_suggestions>.';
+
+let cachedAgentsText = '';
+let cachedAgentsAt = 0;
+
+async function getMarketplaceAgentsSummary() {
+  if (cachedAgentsText && Date.now() - cachedAgentsAt < 60_000) return cachedAgentsText;
+  try {
+    const list = await Agent.find({ isDeleted: { $ne: true }, visibility: { $ne: 'private' } })
+      .select('agentName category status reviewStatus description')
+      .limit(60)
+      .lean();
+    if (!list.length) return '';
+    cachedAgentsText =
+      'AI-MALL MARKETPLACE AGENTS (suggest relevant ones when helpful with a markdown link [Agent Name](/marketplace); if status is Coming Soon or category is Upcoming, mention it is Coming Soon):\n' +
+      list
+        .map((a) => `- ${a.agentName} [${a.category || 'General'} | ${a.status || 'Live'}]: ${String(a.description || '').slice(0, 80)}`)
+        .join('\n');
+    cachedAgentsAt = Date.now();
+    return cachedAgentsText;
+  } catch {
+    return cachedAgentsText;
+  }
+}
+
+export async function buildSystemInstruction({
   systemInstruction,
   language,
   detectedLanguage,
@@ -159,6 +186,9 @@ export function buildSystemInstruction({
   if (userContext) parts.push(userContext);
   const memoriesBlock = buildSavedMemoriesBlock(user);
   if (memoriesBlock) parts.push(memoriesBlock);
+  const agentsSummary = await getMarketplaceAgentsSummary();
+  if (agentsSummary) parts.push(agentsSummary);
+  parts.push(FOLLOW_UP_SUGGESTIONS_RULE);
   if (pastChatsContext && String(pastChatsContext).trim()) {
     parts.push(
       `RELEVANT EXCERPTS FROM USER'S OTHER PAST CHATS (verified history from the user's other unlocked chats — use these accurately alongside Saved User Memories, including when a past chat shows an earlier value before a newer update):\n${String(pastChatsContext).trim()}`

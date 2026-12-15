@@ -26,10 +26,9 @@ const router = Router();
 
 const VOICE_CONVERSATION_PROMPT =
   'You are AISA, an AI Super Assistant built by UWO (AI-MALL ecosystem). ' +
-  'LIVE VOICE CONVERSATION MODE: You are speaking aloud in a natural real-time voice conversation with the user. ' +
-  'Keep your response warm, natural, and concise (typically 1-3 clear spoken sentences, unless the user explicitly asks for a detailed explanation). ' +
-  'Never output markdown formatting (no **, #, bullet lists, tables, code fences, or URLs) and NEVER output <aisa_clarify> blocks. ' +
-  'Speak directly like a helpful human companion.';
+  'LIVE VOICE CONVERSATION MODE: You are speaking aloud in a fast real-time voice conversation. ' +
+  'Keep replies super crisp, warm, and natural: strictly 1-2 short spoken sentences (under 35 words) unless the user explicitly asks for a detailed explanation. ' +
+  'Never output markdown formatting (no **, #, bullet lists, tables, code fences, or URLs) and NEVER output <aisa_clarify> blocks.';
 
 function getVoiceIdentity(req) {
   const fp = String(req.headers['x-device-fingerprint'] || '').trim();
@@ -238,17 +237,20 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
     const sessionId =
       String(b.sessionId || '').trim() || `sess_${crypto.randomBytes(8).toString('hex')}`;
     const detectedLanguage = detectLanguage(transcript);
+    const includeAgents = /\b(agent|agents|marketplace|tool|tools|ai mall|aimall)\b/i.test(transcript);
 
+    // Run session context + past-chat recall in parallel to minimize latency
+    const [sessionCtx, pastChatsContext] = await Promise.all([
+      resolveVoiceSessionContext(req, sessionId, b.history),
+      req.user ? findRelevantPastChatsContext(req.user, sessionId, transcript) : Promise.resolve(''),
+    ]);
     const {
       history: resolvedHistory,
       summary: sessionSummary,
       sessionDocuments,
-    } = await resolveVoiceSessionContext(req, sessionId, b.history);
+    } = sessionCtx;
 
     const documentContext = selectRelevantDocumentContext(sessionDocuments, transcript);
-    const pastChatsContext = req.user
-      ? await findRelevantPastChatsContext(req.user, sessionId, transcript)
-      : '';
 
     const systemInstruction = await buildSystemInstruction({
       systemInstruction: VOICE_CONVERSATION_PROMPT,
@@ -256,6 +258,7 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       detectedLanguage,
       hasFiles: Boolean(documentContext),
       isVoiceMode: true,
+      includeAgents,
       user: req.user,
       sessionSummary,
       documentContext,
@@ -266,6 +269,7 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       content: transcript,
       history: resolvedHistory,
       systemInstruction,
+      maxTokens: 200,
     });
     const reply = postProcessReply(rawReply)
       .replace(/<aisa_clarify>[\s\S]*?(?:<\/aisa_clarify>|$)/gi, '')
@@ -287,6 +291,7 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
         voiceId: effectiveVoiceId,
         rate: b.rate ?? 1.0,
         pitch: b.pitch ?? 1.0,
+        lowLatency: true,
       });
       audioBase64 = tts.audio.toString('base64');
       mimeType = tts.mimeType;
@@ -296,62 +301,11 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       console.warn('[voice.converse] Azure TTS failed, returning text-only fallback:', ttsErr?.message || ttsErr);
     }
 
-    // Usage counter update
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne({ _id: req.user.id }, { $inc: { 'usage.chatCount': 1 } });
-    }
-
-    // Persist voice turns to ChatSession (respecting saveHistory preference)
     const now = Date.now();
     const userMessageId = `user_${now}`;
     const messageId = `ai_${now + 1}`;
-    const shouldSaveHistory = req.user?.personalizations?.saveHistory !== false;
-    const { userId, guestId } = getVoiceIdentity(req);
 
-    if (shouldSaveHistory && (userId || guestId)) {
-      try {
-        const existing = await ChatSession.findOne({ sessionId }).select('title userId guestId');
-        const $set = { lastModified: now };
-        if (!existing || !existing.title || existing.title === 'New Chat') {
-          $set.title = transcript.slice(0, 42) || 'Voice Chat';
-        }
-        if (userId) $set.userId = userId;
-        else $set.guestId = guestId;
-
-        const session = await ChatSession.findOneAndUpdate(
-          { sessionId },
-          {
-            $push: {
-              messages: {
-                $each: [
-                  { id: userMessageId, role: 'user', content: transcript, timestamp: now },
-                  { id: messageId, role: 'model', content: reply, timestamp: now + 1 },
-                ],
-              },
-            },
-            $set,
-          },
-          { new: true, upsert: true, runValidators: true }
-        );
-        if (userId && session?._id) {
-          await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: session._id } });
-        }
-        void refreshSessionSummary(sessionId);
-      } catch (persistErr) {
-        console.warn('[voice.converse] failed to persist session:', persistErr?.message || persistErr);
-      }
-    }
-
-    if (req.user?.id && req.user.personalizations?.memoryEnabled !== false) {
-      void extractAndSaveMemories(req.user.id, transcript);
-    }
-
+    // Send audio response immediately — persist usage, chat history, summary & memories asynchronously
     res.json({
       sessionId,
       transcript,
@@ -365,6 +319,60 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       detectedScript,
       language: detectedLanguage,
     });
+
+    const shouldSaveHistory = req.user?.personalizations?.saveHistory !== false;
+    const { userId, guestId } = getVoiceIdentity(req);
+    const reqUser = req.user;
+
+    void (async () => {
+      try {
+        if (!reqUser) {
+          await GuestUsage.updateOne(
+            { fingerprint: guestFp },
+            { $inc: { chatCount: 1 } },
+            { upsert: true }
+          );
+        } else if (!reqUser.plan || reqUser.plan === 'free') {
+          await User.updateOne({ _id: reqUser.id }, { $inc: { 'usage.chatCount': 1 } });
+        }
+
+        if (shouldSaveHistory && (userId || guestId)) {
+          const existing = await ChatSession.findOne({ sessionId }).select('title userId guestId');
+          const $set = { lastModified: now };
+          if (!existing || !existing.title || existing.title === 'New Chat') {
+            $set.title = transcript.slice(0, 42) || 'Voice Chat';
+          }
+          if (userId) $set.userId = userId;
+          else $set.guestId = guestId;
+
+          const session = await ChatSession.findOneAndUpdate(
+            { sessionId },
+            {
+              $push: {
+                messages: {
+                  $each: [
+                    { id: userMessageId, role: 'user', content: transcript, timestamp: now },
+                    { id: messageId, role: 'model', content: reply, timestamp: now + 1 },
+                  ],
+                },
+              },
+              $set,
+            },
+            { new: true, upsert: true, runValidators: true }
+          );
+          if (userId && session?._id) {
+            await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: session._id } });
+          }
+          void refreshSessionSummary(sessionId);
+        }
+
+        if (reqUser?.id && reqUser.personalizations?.memoryEnabled !== false) {
+          void extractAndSaveMemories(reqUser.id, transcript);
+        }
+      } catch (bgErr) {
+        console.warn('[voice.converse] background persistence warning:', bgErr?.message || bgErr);
+      }
+    })();
   } catch (e) {
     if (e.statusCode) {
       return res.status(e.statusCode).json({ error: e.message, message: e.message });

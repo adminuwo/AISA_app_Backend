@@ -176,6 +176,7 @@ export async function buildSystemInstruction({
   detectedLanguage,
   hasFiles,
   isVoiceMode = false,
+  includeAgents = true,
   user,
   sessionSummary,
   documentContext,
@@ -187,8 +188,10 @@ export async function buildSystemInstruction({
   if (userContext) parts.push(userContext);
   const memoriesBlock = buildSavedMemoriesBlock(user);
   if (memoriesBlock) parts.push(memoriesBlock);
-  const agentsSummary = await getMarketplaceAgentsSummary();
-  if (agentsSummary) parts.push(agentsSummary);
+  if (!isVoiceMode || includeAgents) {
+    const agentsSummary = await getMarketplaceAgentsSummary();
+    if (agentsSummary) parts.push(agentsSummary);
+  }
   if (!isVoiceMode) parts.push(FOLLOW_UP_SUGGESTIONS_RULE);
   if (pastChatsContext && String(pastChatsContext).trim()) {
     parts.push(
@@ -207,8 +210,12 @@ export async function buildSystemInstruction({
   }
   if (!isVoiceMode && !hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
   parts.push(MEDIA_RULE);
-  parts.push(MATH_FORMATTING_RULE);
-  parts.push(languageDirective(language, detectedLanguage));
+  if (!isVoiceMode) parts.push(MATH_FORMATTING_RULE);
+  parts.push(
+    isVoiceMode && (detectedLanguage === 'Hinglish' || detectedLanguage === 'Hindi')
+      ? 'STRICT VOICE LANGUAGE: Even if the user writes in Roman Hinglish or says "Hinglish mein batao", ALWAYS write your Hindi words in Devanagari script (keeping English tech words like MERN, React, API, JavaScript in English) — e.g. "नमस्ते! MERN stack इसलिए अच्छा है क्योंकि यह JavaScript पर based है." Keep it strictly 1-2 short spoken sentences (under 35 words) so speech starts instantly.'
+      : languageDirective(language, detectedLanguage)
+  );
   return parts.join('\n\n');
 }
 
@@ -736,6 +743,7 @@ export async function generateReply({
   images,
   documents,
   extractedDocs,
+  maxTokens = MAX_OUTPUT_TOKENS,
 }) {
   if (!env.OPENAI_API_KEY) {
     throw new AppError('AI service is not configured (OPENAI_API_KEY missing).', 503);
@@ -775,7 +783,7 @@ export async function generateReply({
     try {
       const { data } = await axios.post(
         'https://api.openai.com/v1/chat/completions',
-        { model: env.OPENAI_MODEL, messages, max_tokens: MAX_OUTPUT_TOKENS },
+        { model: env.OPENAI_MODEL, messages, max_tokens: maxTokens },
         {
           headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` },
           timeout: 60000,

@@ -250,11 +250,12 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       ? await findRelevantPastChatsContext(req.user, sessionId, transcript)
       : '';
 
-    const systemInstruction = buildSystemInstruction({
+    const systemInstruction = await buildSystemInstruction({
       systemInstruction: VOICE_CONVERSATION_PROMPT,
       language: b.language,
       detectedLanguage,
       hasFiles: Boolean(documentContext),
+      isVoiceMode: true,
       user: req.user,
       sessionSummary,
       documentContext,
@@ -268,6 +269,7 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
     });
     const reply = postProcessReply(rawReply)
       .replace(/<aisa_clarify>[\s\S]*?(?:<\/aisa_clarify>|$)/gi, '')
+      .replace(/<aisa_suggestions>[\s\S]*?(?:<\/aisa_suggestions>|$)/gi, '')
       .trim();
 
     const effectiveVoiceId = String(

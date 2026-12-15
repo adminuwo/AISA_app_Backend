@@ -175,6 +175,7 @@ export async function buildSystemInstruction({
   language,
   detectedLanguage,
   hasFiles,
+  isVoiceMode = false,
   user,
   sessionSummary,
   documentContext,
@@ -188,7 +189,7 @@ export async function buildSystemInstruction({
   if (memoriesBlock) parts.push(memoriesBlock);
   const agentsSummary = await getMarketplaceAgentsSummary();
   if (agentsSummary) parts.push(agentsSummary);
-  parts.push(FOLLOW_UP_SUGGESTIONS_RULE);
+  if (!isVoiceMode) parts.push(FOLLOW_UP_SUGGESTIONS_RULE);
   if (pastChatsContext && String(pastChatsContext).trim()) {
     parts.push(
       `RELEVANT EXCERPTS FROM USER'S OTHER PAST CHATS (verified history from the user's other unlocked chats — use these accurately alongside Saved User Memories, including when a past chat shows an earlier value before a newer update):\n${String(pastChatsContext).trim()}`
@@ -204,7 +205,7 @@ export async function buildSystemInstruction({
       `SESSION UPLOADED DOCUMENTS (files uploaded earlier in this chat — answer follow-up questions directly from this content without asking the user to re-upload):\n${String(documentContext).trim()}`
     );
   }
-  if (!hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
+  if (!isVoiceMode && !hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
   parts.push(MEDIA_RULE);
   parts.push(MATH_FORMATTING_RULE);
   parts.push(languageDirective(language, detectedLanguage));

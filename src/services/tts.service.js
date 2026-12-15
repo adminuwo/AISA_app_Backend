@@ -185,8 +185,9 @@ export function detectSpeechScript(text = '') {
  */
 export function cleanTextForSpeech(rawText = '', isHindiLike = false) {
   let text = String(rawText || '');
-  // Remove clarifying JSON blocks
+  // Remove clarifying & follow-up suggestion JSON blocks
   text = text.replace(/<aisa_clarify>[\s\S]*?(?:<\/aisa_clarify>|$)/gi, ' ');
+  text = text.replace(/<aisa_suggestions>[\s\S]*?(?:<\/aisa_suggestions>|$)/gi, ' ');
   text = text.replace(/```aisa[_-]clarify[\s\S]*?(?:```|$)/gi, ' ');
   // Replace fenced code blocks with a brief cue
   text = text.replace(/```[\s\S]*?```/g, isHindiLike ? ' कोड उदाहरण स्क्रीन पर दिया गया है। ' : ' Code snippet shown on screen. ');

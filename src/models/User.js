@@ -70,9 +70,23 @@ const userSchema = new mongoose.Schema(
     },
     personalizations: { type: mongoose.Schema.Types.Mixed, default: {} },
     plan: { type: String, default: 'free' },
+    subscription: {
+      billingCycle: { type: String, enum: ['none', 'monthly', 'yearly'], default: 'none' },
+      status: { type: String, enum: ['free', 'active', 'expired'], default: 'free' },
+      startedAt: { type: Date, default: null },
+      expiresAt: { type: Date, default: null },
+      lastOrderId: { type: String, default: '' },
+      lastPaymentId: { type: String, default: '' },
+    },
     usage: {
       chatCount: { type: Number, default: 0 },
       mediaUploadCount: { type: Number, default: 0 },
+      dailyChatCount: { type: Number, default: 0 },
+      dailyResetKey: { type: String, default: '' },
+      monthlyUploadCount: { type: Number, default: 0 },
+      monthlyVoiceSecondsUsed: { type: Number, default: 0 },
+      monthlyResetKey: { type: String, default: '' },
+      bonusVoiceSeconds: { type: Number, default: 0 },
     },
     userProfile: {
       roles: { type: [String], default: [] },

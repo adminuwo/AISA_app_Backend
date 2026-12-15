@@ -8,6 +8,8 @@ import PersonalTask from '../models/PersonalTask.js';
 import { verifyToken } from '../middleware/auth.js';
 import { storeUserAvatar } from '../services/avatar.service.js';
 import { sendAccountDeletedEmail } from '../services/email.service.js';
+import { getPlanConfig } from '../config/plans.js';
+import { getEffectiveUsage, resolveEffectivePlanId } from '../services/usage.service.js';
 import { normEmail } from '../utils/helpers.js';
 
 const router = Router();
@@ -21,7 +23,8 @@ const getProfile = async (req, res) => {
   try {
     const user = await User.findById(req.user.id).select(USER_SAFE_SELECT);
     if (!user) return msg(res, 404, 'User not found');
-    res.json(user);
+    const eff = getEffectiveUsage(user);
+    res.json({ ...user.toJSON(), plan: eff.planId, usageSummary: eff });
   } catch {
     msg(res, 500, 'Something went wrong');
   }
@@ -244,6 +247,7 @@ router.post('/memories', async (req, res) => {
     const user = await User.findById(req.user.id);
     if (!user) return msg(res, 404, 'User not found');
 
+    const maxMemoriesForPlan = getPlanConfig(resolveEffectivePlanId(user)).limits.maxMemories || MAX_USER_MEMORIES;
     const current = Array.isArray(user.memories) ? user.memories : [];
     const norm = content.toLowerCase();
     const existing = current.find((m) => String(m?.content || '').trim().toLowerCase() === norm);
@@ -257,6 +261,15 @@ router.post('/memories', async (req, res) => {
       existing.updatedAt = now;
       savedMemory = existing;
     } else {
+      if (current.length >= maxMemoriesForPlan) {
+        const limitMsg = `Your current plan supports up to ${maxMemoriesForPlan} saved memories. Upgrade to AISA™ Plus or Pro for more!`;
+        return res.status(403).json({
+          code: 'MEMORY_LIMIT_REACHED',
+          error: limitMsg,
+          message: limitMsg,
+          msg: limitMsg,
+        });
+      }
       savedMemory = {
         id: `mem_${crypto.randomBytes(6).toString('hex')}`,
         content,
@@ -266,9 +279,6 @@ router.post('/memories', async (req, res) => {
         updatedAt: now,
       };
       current.push(savedMemory);
-      if (current.length > MAX_USER_MEMORIES) {
-        current.splice(0, current.length - MAX_USER_MEMORIES);
-      }
     }
 
     user.memories = current;

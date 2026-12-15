@@ -21,6 +21,7 @@ import {
   sendResetPasswordOTPEmail,
   welcomeEmail,
 } from '../services/email.service.js';
+import { getEffectiveUsage, resolveEffectivePlanId } from '../services/usage.service.js';
 
 const router = Router();
 const fail = (res, status, error) => res.status(status).json({ error, message: error });
@@ -132,6 +133,7 @@ router.post('/login', async (req, res) => {
       message: 'LogIn Successfully',
       token,
       role: user.role,
+      plan: resolveEffectivePlanId(user),
       avatar: user.avatar,
       personalizations: user.personalizations,
     });
@@ -209,6 +211,7 @@ router.post('/google', async (req, res) => {
       message: 'Google Login Successful',
       token,
       role: user.role,
+      plan: resolveEffectivePlanId(user),
       personalizations: user.personalizations,
     });
   } catch (err) {
@@ -224,7 +227,8 @@ router.get('/me', verifyToken, async (req, res) => {
     if (!user) return fail(res, 404, 'User not found');
     await recordDeviceAndNotify(user, req, { onlyIfNewDevice: true });
     await touchActiveDevice(user, req);
-    res.json(user.toJSON());
+    const eff = getEffectiveUsage(user);
+    res.json({ ...user.toJSON(), plan: eff.planId, usageSummary: eff });
   } catch (err) {
     console.error('[me]', err);
     fail(res, 500, 'Server error during session verification');

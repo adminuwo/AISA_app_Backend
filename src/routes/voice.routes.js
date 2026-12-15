@@ -1,10 +1,15 @@
 import crypto from 'crypto';
 import { Router } from 'express';
 import ChatSession from '../models/ChatSession.js';
-import GuestUsage from '../models/GuestUsage.js';
 import User from '../models/User.js';
 import { env } from '../config/env.js';
 import { optionalVerifyToken, verifyToken } from '../middleware/auth.js';
+import {
+  checkChatAndMediaQuota,
+  checkVoiceQuota,
+  estimateTtsSeconds,
+  recordVoiceUsage,
+} from '../services/usage.service.js';
 import {
   buildSystemInstruction,
   extractAndSaveMemories,
@@ -105,11 +110,25 @@ router.post('/transcribe', verifyToken, async (req, res, next) => {
     const b64 = String(audioBase64 || '').replace(/^data:[^;]+;base64,/, '');
     const audio = Buffer.from(b64, 'base64');
     if (!audio.length) return res.status(400).json({ error: 'Audio file is required.', message: 'Audio file is required.' });
+    if (audio.length > 3 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Audio clip is too long (max 3 MB).', message: 'Audio clip is too long (max 3 MB).' });
+    }
 
     // The app sends data-URI mime like "audio/wav"; prefer the declared one.
     if (isSilentWav(audio)) return res.json({ text: '' });
 
+    // Estimate audio duration (~16KB/sec for WAV, ~6KB/sec for m4a/webm) and check Voice Pool quota
+    const bytesPerSec = String(mimeType).includes('wav') ? 32000 : 6000;
+    const estSeconds = Math.max(3, Math.min(180, Math.ceil(audio.length / bytesPerSec)));
+    const voiceQuota = await checkVoiceQuota(req, { estimatedSeconds: estSeconds });
+    if (!voiceQuota.ok) {
+      return res.status(voiceQuota.status).json({ code: voiceQuota.code, error: voiceQuota.code, message: voiceQuota.message });
+    }
+
     const text = await transcribeWithOpenAI({ audio, mimeType, fileName, language, prompt });
+    if (text && text.trim()) {
+      void recordVoiceUsage(req, { secondsUsed: estSeconds }).catch(() => {});
+    }
     res.json({ text });
   } catch (e) {
     if (e.statusCode) return res.status(e.statusCode).json({ error: e.message, message: e.message });
@@ -131,7 +150,7 @@ router.get('/voices', optionalVerifyToken, (_req, res) => {
   });
 });
 
-/* POST /api/voice/synthesize  { text, languageCode?, voiceId?, gender?, rate?, pitch?, format? } -> audio/mpeg (or JSON) */
+/* POST /api/voice/synthesize  { text, languageCode?, voiceId?, gender?, rate?, pitch?, preview?, format? } -> audio/mpeg (or JSON) */
 router.post('/synthesize', optionalVerifyToken, async (req, res, next) => {
   try {
     const b = req.body || {};
@@ -140,8 +159,24 @@ router.post('/synthesize', optionalVerifyToken, async (req, res, next) => {
       return res.status(400).json({ error: 'text is required', message: 'text is required' });
     }
 
-    const effectiveVoiceId =
-      String(b.voiceId || req.user?.personalizations?.voiceId || DEFAULT_VOICE_ID).trim();
+    const isPreview = Boolean(b.preview) && text.length <= 140;
+    const requestedVoiceId = String(
+      b.voiceId || req.user?.personalizations?.voiceId || DEFAULT_VOICE_ID
+    ).trim();
+    const estSeconds = estimateTtsSeconds(text);
+
+    const voiceQuota = await checkVoiceQuota(req, {
+      estimatedSeconds: estSeconds,
+      voiceId: requestedVoiceId,
+      isPreview,
+    });
+    if (!voiceQuota.ok) {
+      return res.status(voiceQuota.status).json({ code: voiceQuota.code, error: voiceQuota.code, message: voiceQuota.message });
+    }
+
+    const effectiveVoiceId = isPreview
+      ? requestedVoiceId
+      : voiceQuota.effectiveVoiceId || requestedVoiceId;
 
     const result = await synthesizeWithAzureSpeech({
       text,
@@ -151,6 +186,10 @@ router.post('/synthesize', optionalVerifyToken, async (req, res, next) => {
       rate: b.rate ?? 1.0,
       pitch: b.pitch ?? 1.0,
     });
+
+    if (!isPreview && !result.cached) {
+      void recordVoiceUsage(req, { secondsUsed: estSeconds }).catch(() => {});
+    }
 
     res.setHeader('X-TTS-Voice', result.voice);
     res.setHeader('X-TTS-Script', result.detectedScript);
@@ -214,24 +253,20 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       return res.json({ empty: true, transcript: '', reply: '' });
     }
 
-    // Enforce guest & free-plan limits identically to POST /api/chat
-    const guestFp = String(req.headers['x-device-fingerprint'] || req.ip || 'anon').trim();
-    if (!req.user) {
-      const g = await GuestUsage.findOne({ fingerprint: guestFp }).lean();
-      if ((g?.chatCount || 0) >= 4) {
-        return res.status(403).json({
-          error: 'GUEST_CHAT_LIMIT_REACHED',
-          message: 'You have used your 4 free guest chats. Please log in or create an account to continue.',
-        });
-      }
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      const chatCount = req.user.usage?.chatCount || 0;
-      if (chatCount >= 15) {
-        return res.status(403).json({
-          error: 'FREE_CHAT_LIMIT_REACHED',
-          message: 'You have reached your 15 free chat limit. Please upgrade your plan to continue.',
-        });
-      }
+    // Enforce both daily chat FUP + monthly Voice Pool quotas
+    const chatQuota = await checkChatAndMediaQuota(req, { imageCount: 0, docCount: 0 });
+    if (!chatQuota.ok) {
+      return res.status(chatQuota.status).json({ code: chatQuota.code, error: chatQuota.code, message: chatQuota.message });
+    }
+    const requestedVoiceId = String(
+      b.voiceId || req.user?.personalizations?.voiceId || DEFAULT_VOICE_ID
+    ).trim();
+    const voiceQuota = await checkVoiceQuota(req, {
+      estimatedSeconds: 10,
+      voiceId: requestedVoiceId,
+    });
+    if (!voiceQuota.ok) {
+      return res.status(voiceQuota.status).json({ code: voiceQuota.code, error: voiceQuota.code, message: voiceQuota.message });
     }
 
     const sessionId =
@@ -242,7 +277,9 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
     // Run session context + past-chat recall in parallel to minimize latency
     const [sessionCtx, pastChatsContext] = await Promise.all([
       resolveVoiceSessionContext(req, sessionId, b.history),
-      req.user ? findRelevantPastChatsContext(req.user, sessionId, transcript) : Promise.resolve(''),
+      req.user && chatQuota.eff?.pastChatsEnabled
+        ? findRelevantPastChatsContext(req.user, sessionId, transcript)
+        : Promise.resolve(''),
     ]);
     const {
       history: resolvedHistory,
@@ -276,9 +313,7 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       .replace(/<aisa_suggestions>[\s\S]*?(?:<\/aisa_suggestions>|$)/gi, '')
       .trim();
 
-    const effectiveVoiceId = String(
-      b.voiceId || req.user?.personalizations?.voiceId || DEFAULT_VOICE_ID
-    ).trim();
+    const effectiveVoiceId = voiceQuota.effectiveVoiceId || requestedVoiceId;
 
     let audioBase64 = '';
     let mimeType = 'audio/mpeg';
@@ -304,6 +339,7 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
     const now = Date.now();
     const userMessageId = `user_${now}`;
     const messageId = `ai_${now + 1}`;
+    const spokenSeconds = estimateTtsSeconds(reply);
 
     // Send audio response immediately — persist usage, chat history, summary & memories asynchronously
     res.json({
@@ -326,15 +362,7 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
 
     void (async () => {
       try {
-        if (!reqUser) {
-          await GuestUsage.updateOne(
-            { fingerprint: guestFp },
-            { $inc: { chatCount: 1 } },
-            { upsert: true }
-          );
-        } else if (!reqUser.plan || reqUser.plan === 'free') {
-          await User.updateOne({ _id: reqUser.id }, { $inc: { 'usage.chatCount': 1 } });
-        }
+        await recordVoiceUsage(req, { secondsUsed: spokenSeconds, countAsChat: true });
 
         if (shouldSaveHistory && (userId || guestId)) {
           const existing = await ChatSession.findOne({ sessionId }).select('title userId guestId');

@@ -4,6 +4,8 @@ import Agent from '../models/Agent.js';
 import { env } from '../config/env.js';
 import ChatSession from '../models/ChatSession.js';
 import User from '../models/User.js';
+import { getPlanConfig } from '../config/plans.js';
+import { resolveEffectivePlanId } from './usage.service.js';
 import { AppError } from '../utils/AppError.js';
 
 const MAX_DOC_CHARS = 36000;
@@ -470,8 +472,9 @@ export async function extractAndSaveMemories(userId, userMessage) {
 
   extractingMemoryUsers.add(uid);
   try {
-    const user = await User.findById(uid).select('memories personalizations');
+    const user = await User.findById(uid).select('plan subscription memories personalizations');
     if (!user || user.personalizations?.memoryEnabled === false) return;
+    const maxMemoriesForPlan = getPlanConfig(resolveEffectivePlanId(user)).limits.maxMemories || MAX_USER_MEMORIES;
 
     const current = Array.isArray(user.memories) ? user.memories : [];
     const existingList =
@@ -547,8 +550,8 @@ export async function extractAndSaveMemories(userId, userMessage) {
 
     if (addedCount === 0 && removedCount === 0) return;
 
-    if (next.length > MAX_USER_MEMORIES) {
-      next = next.slice(-MAX_USER_MEMORIES);
+    if (next.length > maxMemoriesForPlan) {
+      next = next.slice(-maxMemoriesForPlan);
     }
 
     user.memories = next;

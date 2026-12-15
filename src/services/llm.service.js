@@ -4,6 +4,8 @@ import Agent from '../models/Agent.js';
 import { env } from '../config/env.js';
 import ChatSession from '../models/ChatSession.js';
 import User from '../models/User.js';
+import { getPlanConfig } from '../config/plans.js';
+import { resolveEffectivePlanId } from './usage.service.js';
 import { AppError } from '../utils/AppError.js';
 
 const MAX_DOC_CHARS = 36000;
@@ -175,6 +177,8 @@ export async function buildSystemInstruction({
   language,
   detectedLanguage,
   hasFiles,
+  isVoiceMode = false,
+  includeAgents = true,
   user,
   sessionSummary,
   documentContext,
@@ -186,9 +190,11 @@ export async function buildSystemInstruction({
   if (userContext) parts.push(userContext);
   const memoriesBlock = buildSavedMemoriesBlock(user);
   if (memoriesBlock) parts.push(memoriesBlock);
-  const agentsSummary = await getMarketplaceAgentsSummary();
-  if (agentsSummary) parts.push(agentsSummary);
-  parts.push(FOLLOW_UP_SUGGESTIONS_RULE);
+  if (!isVoiceMode || includeAgents) {
+    const agentsSummary = await getMarketplaceAgentsSummary();
+    if (agentsSummary) parts.push(agentsSummary);
+  }
+  if (!isVoiceMode) parts.push(FOLLOW_UP_SUGGESTIONS_RULE);
   if (pastChatsContext && String(pastChatsContext).trim()) {
     parts.push(
       `RELEVANT EXCERPTS FROM USER'S OTHER PAST CHATS (verified history from the user's other unlocked chats — use these accurately alongside Saved User Memories, including when a past chat shows an earlier value before a newer update):\n${String(pastChatsContext).trim()}`
@@ -204,10 +210,14 @@ export async function buildSystemInstruction({
       `SESSION UPLOADED DOCUMENTS (files uploaded earlier in this chat — answer follow-up questions directly from this content without asking the user to re-upload):\n${String(documentContext).trim()}`
     );
   }
-  if (!hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
+  if (!isVoiceMode && !hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
   parts.push(MEDIA_RULE);
-  parts.push(MATH_FORMATTING_RULE);
-  parts.push(languageDirective(language, detectedLanguage));
+  if (!isVoiceMode) parts.push(MATH_FORMATTING_RULE);
+  parts.push(
+    isVoiceMode && (detectedLanguage === 'Hinglish' || detectedLanguage === 'Hindi')
+      ? 'STRICT VOICE LANGUAGE: Even if the user writes in Roman Hinglish or says "Hinglish mein batao", ALWAYS write your Hindi words in Devanagari script (keeping English tech words like MERN, React, API, JavaScript in English) — e.g. "नमस्ते! MERN stack इसलिए अच्छा है क्योंकि यह JavaScript पर based है." Keep it strictly 1-2 short spoken sentences (under 35 words) so speech starts instantly.'
+      : languageDirective(language, detectedLanguage)
+  );
   return parts.join('\n\n');
 }
 
@@ -462,8 +472,9 @@ export async function extractAndSaveMemories(userId, userMessage) {
 
   extractingMemoryUsers.add(uid);
   try {
-    const user = await User.findById(uid).select('memories personalizations');
+    const user = await User.findById(uid).select('plan subscription memories personalizations');
     if (!user || user.personalizations?.memoryEnabled === false) return;
+    const maxMemoriesForPlan = getPlanConfig(resolveEffectivePlanId(user)).limits.maxMemories || MAX_USER_MEMORIES;
 
     const current = Array.isArray(user.memories) ? user.memories : [];
     const existingList =
@@ -539,8 +550,8 @@ export async function extractAndSaveMemories(userId, userMessage) {
 
     if (addedCount === 0 && removedCount === 0) return;
 
-    if (next.length > MAX_USER_MEMORIES) {
-      next = next.slice(-MAX_USER_MEMORIES);
+    if (next.length > maxMemoriesForPlan) {
+      next = next.slice(-maxMemoriesForPlan);
     }
 
     user.memories = next;
@@ -735,6 +746,7 @@ export async function generateReply({
   images,
   documents,
   extractedDocs,
+  maxTokens = MAX_OUTPUT_TOKENS,
 }) {
   if (!env.OPENAI_API_KEY) {
     throw new AppError('AI service is not configured (OPENAI_API_KEY missing).', 503);
@@ -774,7 +786,7 @@ export async function generateReply({
     try {
       const { data } = await axios.post(
         'https://api.openai.com/v1/chat/completions',
-        { model: env.OPENAI_MODEL, messages, max_tokens: MAX_OUTPUT_TOKENS },
+        { model: env.OPENAI_MODEL, messages, max_tokens: maxTokens },
         {
           headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` },
           timeout: 60000,

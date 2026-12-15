@@ -13,6 +13,7 @@ import reminderRoutes from './routes/reminders.routes.js';
 import personalTaskRoutes from './routes/personalTasks.routes.js';
 import supportRoutes from './routes/support.routes.js';
 import feedbackRoutes from './routes/feedback.routes.js';
+import billingRoutes from './routes/billing.routes.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -26,7 +27,14 @@ app.use(
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Fingerprint', 'X-Device-Label', 'Accept'],
   })
 );
-app.use(express.json({ limit: '50mb' }));
+app.use(
+  express.json({
+    limit: '50mb',
+    verify: (req, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // Log every request, user action, warning (4xx), and error (5xx)
@@ -68,6 +76,7 @@ app.use('/api/reminders', reminderRoutes);
 app.use('/api/personal-assistant', personalTaskRoutes);
 app.use('/api/support', supportRoutes);
 app.use('/api/feedback', feedbackRoutes);
+app.use('/api/billing', billingRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

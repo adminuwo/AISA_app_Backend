@@ -46,6 +46,9 @@ export const env = {
   ),
   AZURE_SPEECH_KEY: clean(process.env.AZURE_SPEECH_KEY) || '',
   AZURE_SPEECH_REGION: clean(process.env.AZURE_SPEECH_REGION) || 'centralindia',
+  RAZORPAY_KEY_ID: clean(process.env.RAZORPAY_KEY_ID) || '',
+  RAZORPAY_KEY_SECRET: clean(process.env.RAZORPAY_KEY_SECRET) || '',
+  RAZORPAY_WEBHOOK_SECRET: clean(process.env.RAZORPAY_WEBHOOK_SECRET) || '',
 };
 
 export const isProd = env.NODE_ENV === 'production';

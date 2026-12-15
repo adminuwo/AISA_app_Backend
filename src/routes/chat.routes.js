@@ -2,10 +2,13 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import ChatSession from '../models/ChatSession.js';
-import GuestUsage from '../models/GuestUsage.js';
 import User from '../models/User.js';
 import { env } from '../config/env.js';
 import { optionalVerifyToken, verifyToken } from '../middleware/auth.js';
+import {
+  checkChatAndMediaQuota,
+  recordChatAndMediaUsage,
+} from '../services/usage.service.js';
 import {
   buildSystemInstruction,
   extractAndSaveMemories,
@@ -155,41 +158,19 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
 
     const images = b.image ?? b.images;
     const documents = b.document ?? b.documents;
-    const hasFiles = Boolean(
-      (Array.isArray(images) ? images.length : images) || (Array.isArray(documents) ? documents.length : documents)
-    );
+    const imageCount = Array.isArray(images) ? images.length : images ? 1 : 0;
+    const docCount = Array.isArray(documents) ? documents.length : documents ? 1 : 0;
+    const fileCount = imageCount + docCount;
+    const hasFiles = fileCount > 0;
 
-    // Enforce guest & free-plan limits
-    const guestFp = String(req.headers['x-device-fingerprint'] || req.ip || 'anon').trim();
-    if (!req.user) {
-      if (hasFiles) {
-        return res.status(403).json({
-          error: 'GUEST_MEDIA_NOT_ALLOWED',
-          message: 'Please log in or create an account to upload media.',
-        });
-      }
-      const g = await GuestUsage.findOne({ fingerprint: guestFp }).lean();
-      if ((g?.chatCount || 0) >= 4) {
-        return res.status(403).json({
-          error: 'GUEST_CHAT_LIMIT_REACHED',
-          message: 'You have used your 4 free guest chats. Please log in or create an account to continue.',
-        });
-      }
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      const chatCount = req.user.usage?.chatCount || 0;
-      const mediaCount = req.user.usage?.mediaUploadCount || 0;
-      if (chatCount >= 15) {
-        return res.status(403).json({
-          error: 'FREE_CHAT_LIMIT_REACHED',
-          message: 'You have reached your 15 free chat limit. Please upgrade your plan to continue.',
-        });
-      }
-      if (hasFiles && mediaCount >= 4) {
-        return res.status(403).json({
-          error: 'FREE_MEDIA_LIMIT_REACHED',
-          message: 'You have reached your 4 free media upload limit. Please upgrade your plan to upload more.',
-        });
-      }
+    // Enforce plan & guest limits (daily FUP, monthly uploads, max 2 files/msg, dual IP+FP guest cap)
+    const quota = await checkChatAndMediaQuota(req, { imageCount, docCount });
+    if (!quota.ok) {
+      return res.status(quota.status).json({
+        code: quota.code,
+        error: quota.code,
+        message: quota.message,
+      });
     }
 
     const detectedLanguage = detectLanguage(content);
@@ -210,9 +191,10 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     const freshNames = new Set(extractedDocs.map((d) => d.name));
     const priorDocs = sessionDocuments.filter((d) => !freshNames.has(d.name));
     const documentContext = selectRelevantDocumentContext(priorDocs, content);
-    const pastChatsContext = req.user
-      ? await findRelevantPastChatsContext(req.user, b.sessionId, content)
-      : '';
+    const pastChatsContext =
+      req.user && quota.eff?.pastChatsEnabled
+        ? await findRelevantPastChatsContext(req.user, b.sessionId, content)
+        : '';
 
     const reply = await generateReply({
       content,
@@ -231,18 +213,9 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
       }),
     });
 
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
+    await recordChatAndMediaUsage(req, { fileCount }).catch((usageErr) => {
+      console.warn('[chat.usage] failed to record usage:', usageErr?.message || usageErr);
+    });
 
     if (req.user?.id && req.user.personalizations?.memoryEnabled !== false) {
       void extractAndSaveMemories(req.user.id, content);
@@ -443,18 +416,6 @@ router.post('/:sessionId/share', optionalVerifyToken, async (req, res, next) => 
 
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol).split(',')[0].trim();
     const base = env.PUBLIC_BASE_URL || `${proto}://${req.get('host')}`;
-    if (!req.user) {
-      await GuestUsage.updateOne(
-        { fingerprint: guestFp },
-        { $inc: { chatCount: 1 } },
-        { upsert: true }
-      );
-    } else if (!req.user.plan || req.user.plan === 'free') {
-      await User.updateOne(
-        { _id: req.user.id },
-        { $inc: { 'usage.chatCount': 1, ...(hasFiles ? { 'usage.mediaUploadCount': 1 } : {}) } }
-      );
-    }
 
     res.json({
       success: true,

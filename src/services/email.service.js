@@ -190,3 +190,21 @@ export const sendFeedbackEmail = ({ type, userName, userEmail, prompt, responseT
     ),
   });
 
+export const sendPaymentReceiptEmail = (email, name, { itemName, amountInr, billingCycle, paymentId, expiresAt }) =>
+  sendBrandedEmail({
+    to: email,
+    subject: `Payment Confirmed — ${itemName} (AISA™)`,
+    html: layout(
+      'Payment confirmed',
+      `<p>Hi ${escapeHtml(name || 'there')}, thank you for upgrading your AISA™ experience!</p>
+      <ul>
+        <li><b>Item:</b> ${escapeHtml(itemName)}</li>
+        <li><b>Amount Paid:</b> ₹${escapeHtml(String(amountInr))}</li>
+        <li><b>Billing:</b> ${escapeHtml(billingCycle === 'yearly' ? 'Annual (365 days)' : billingCycle === 'one_time' ? 'One-Time Add-On (Never Expires)' : 'Monthly (30 days)')}</li>
+        <li><b>Payment ID:</b> ${escapeHtml(paymentId || '—')}</li>
+        ${expiresAt ? `<li><b>Valid Until:</b> ${escapeHtml(new Date(expiresAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }))}</li>` : ''}
+      </ul>
+      <p><a href="${escapeHtml(env.FRONTEND_URL)}">Open AISA™</a></p>`
+    ),
+  });
+

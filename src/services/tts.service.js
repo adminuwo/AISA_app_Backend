@@ -185,8 +185,9 @@ export function detectSpeechScript(text = '') {
  */
 export function cleanTextForSpeech(rawText = '', isHindiLike = false) {
   let text = String(rawText || '');
-  // Remove clarifying JSON blocks
+  // Remove clarifying & follow-up suggestion JSON blocks
   text = text.replace(/<aisa_clarify>[\s\S]*?(?:<\/aisa_clarify>|$)/gi, ' ');
+  text = text.replace(/<aisa_suggestions>[\s\S]*?(?:<\/aisa_suggestions>|$)/gi, ' ');
   text = text.replace(/```aisa[_-]clarify[\s\S]*?(?:```|$)/gi, ' ');
   // Replace fenced code blocks with a brief cue
   text = text.replace(/```[\s\S]*?```/g, isHindiLike ? ' कोड उदाहरण स्क्रीन पर दिया गया है। ' : ' Code snippet shown on screen. ');
@@ -318,14 +319,16 @@ function buildSsml({ text, locale, voiceName, rate = 1.0, pitch = 1.0 }) {
   return `<speak version="1.0" xml:lang="${locale}"><voice xml:lang="${locale}" name="${voiceName}">${body}</voice></speak>`;
 }
 
-async function callAzureTts(ssml) {
+async function callAzureTts(ssml, lowLatency = false) {
   const region = env.AZURE_SPEECH_REGION || 'centralindia';
   const url = `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`;
   const res = await axios.post(url, ssml, {
     headers: {
       'Ocp-Apim-Subscription-Key': env.AZURE_SPEECH_KEY,
       'Content-Type': 'application/ssml+xml',
-      'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3',
+      'X-Microsoft-OutputFormat': lowLatency
+        ? 'audio-16khz-32kbitrate-mono-mp3'
+        : 'audio-24khz-48kbitrate-mono-mp3',
       'User-Agent': 'AISA-Backend/1.0',
     },
     responseType: 'arraybuffer',
@@ -345,6 +348,7 @@ export async function synthesizeWithAzureSpeech({
   gender = 'FEMALE',
   rate = 1.0,
   pitch = 1.0,
+  lowLatency = false,
 }) {
   if (!env.AZURE_SPEECH_KEY) {
     throw new AppError('Text-to-speech is not configured on this server (AZURE_SPEECH_KEY missing).', 503);
@@ -387,7 +391,7 @@ export async function synthesizeWithAzureSpeech({
       rate,
       pitch,
     });
-    audioBuffer = await callAzureTts(ssml);
+    audioBuffer = await callAzureTts(ssml, lowLatency);
   } catch (err) {
     // Fallback cleanly if an expressive/regional voice rejects prosody or isn't enabled
     if (voiceSpec.fallbackVoice && voiceSpec.fallbackVoice !== voiceSpec.voiceName) {
@@ -399,7 +403,7 @@ export async function synthesizeWithAzureSpeech({
         rate,
         pitch: 1.0,
       });
-      audioBuffer = await callAzureTts(fallbackSsml);
+      audioBuffer = await callAzureTts(fallbackSsml, lowLatency);
     } else {
       const status = err?.response?.status;
       const detail = err?.message || 'Azure Speech synthesis failed';

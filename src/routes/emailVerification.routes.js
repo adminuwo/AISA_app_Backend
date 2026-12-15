@@ -4,6 +4,7 @@ import { signToken } from '../utils/jwt.js';
 import { generateOTP, normEmail } from '../utils/helpers.js';
 import { recordDeviceAndNotify } from '../utils/deviceTracking.js';
 import { sendVerificationEmail, welcomeEmail } from '../services/email.service.js';
+import { checkBurstLimit } from '../services/usage.service.js';
 
 const router = Router();
 
@@ -48,6 +49,15 @@ router.post('/resend', async (req, res) => {
   try {
     const email = normEmail(req.body.email);
     if (!email) return res.status(400).json({ error: 'Email is required', message: 'Email is required' });
+    const allowed = checkBurstLimit(`otp_resend:${email}`, 1, 60_000);
+    if (!allowed) {
+      return res.status(429).json({
+        code: 'OTP_RESEND_COOLDOWN',
+        error: 'Please wait 60 seconds before requesting another verification email.',
+        message: 'Please wait 60 seconds before requesting another verification email.',
+        retryAfterSec: 60,
+      });
+    }
     const user = await User.findOne({ email });
     if (!user) return res.status(404).json({ error: 'User not found', message: 'User not found' });
     if (user.isVerified) return res.status(400).json({ error: 'Email already verified', message: 'Email already verified' });

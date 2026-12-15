@@ -36,7 +36,7 @@ const PAST_CHAT_OVERVIEW_RE =
   /\b(previous chats?|past chats?|other chats?|last chat|earlier chat|chat history|what did we (talk|discuss)|remember from (earlier|before|last))\b/i;
 
 const MEMORY_TRIGGER_RE =
-  /\b(remember|don'?t forget|do not forget|save this|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|i know\b|i use\b|i build\b|i want to build|i code in|i develop\b|i specialize|experienced in|familiar with|my skills?|my app|my website|my platform|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh|mera naam|mera project|mera budget|meri company|bhoolna mat|mujhe .+ aata)\b/i;
+  /\b(remember|don'?t forget|do not forget|save this|save\s*k[ae]?r(?:\s*ke)?\s*rakh\w*|save\s*kar\w*|save\s*rakh\w*|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|i know\b|i use\b|i build\b|i want to build|i code in|i develop\b|i specialize|experienced in|familiar with|my skills?|my app|my website|my platform|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh\w*|mera naam|mera project|mera budget|meri company|bhoolna mat|mujhe .+ aata)\b/i;
 
 /* ---------------- Prompt construction ---------------- */
 

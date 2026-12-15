@@ -2,6 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import axios from 'axios';
+import jwt from 'jsonwebtoken';
 import { OAuth2Client } from 'google-auth-library';
 import User from '../models/User.js';
 import ChatSession from '../models/ChatSession.js';
@@ -25,6 +26,67 @@ import { getEffectiveUsage, resolveEffectivePlanId } from '../services/usage.ser
 
 const router = Router();
 const fail = (res, status, error) => res.status(status).json({ error, message: error });
+
+const APPLE_KEYS_URL = 'https://appleid.apple.com/auth/keys';
+const APPLE_ISSUER = 'https://appleid.apple.com';
+const APPLE_ALLOWED_AUDIENCES = Array.from(
+  new Set(
+    [
+      'com.uwo.aisa',
+      'host.exp.Exponent',
+      ...(process.env.APPLE_CLIENT_ID ? [process.env.APPLE_CLIENT_ID.trim()] : []),
+    ].filter(Boolean)
+  )
+);
+let appleJwksCache = { keys: [], fetchedAt: 0 };
+
+async function getApplePublicKeys(forceRefresh = false) {
+  const fresh = !forceRefresh && appleJwksCache.keys.length > 0 && Date.now() - appleJwksCache.fetchedAt < 6 * 60 * 60 * 1000;
+  if (fresh) return appleJwksCache.keys;
+  const { data } = await axios.get(APPLE_KEYS_URL, { timeout: 10000 });
+  const keys = Array.isArray(data?.keys) ? data.keys : [];
+  if (!keys.length) throw new Error('Unable to load Apple signing keys');
+  appleJwksCache = { keys, fetchedAt: Date.now() };
+  return keys;
+}
+
+async function verifyAppleIdentityToken(identityToken) {
+  const decodedHeader = jwt.decode(identityToken, { complete: true });
+  const kid = decodedHeader?.header?.kid;
+  if (!kid) throw new Error('Missing key id in Apple identity token');
+
+  let keys = await getApplePublicKeys(false);
+  let jwk = keys.find((k) => k.kid === kid);
+  if (!jwk) {
+    keys = await getApplePublicKeys(true);
+    jwk = keys.find((k) => k.kid === kid);
+  }
+  if (!jwk) throw new Error('Matching Apple public signing key not found');
+
+  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const payload = jwt.verify(identityToken, publicKey, {
+    algorithms: ['RS256'],
+    issuer: APPLE_ISSUER,
+    audience: APPLE_ALLOWED_AUDIENCES,
+  });
+
+  if (!payload || !payload.sub) {
+    throw new Error('Invalid Apple identity token payload');
+  }
+  return payload;
+}
+
+function parseAppleFullName(fullName) {
+  if (!fullName) return '';
+  if (typeof fullName === 'string') return fullName.trim();
+  if (typeof fullName === 'object') {
+    const parts = [fullName.givenName, fullName.middleName, fullName.familyName]
+      .map((p) => String(p || '').trim())
+      .filter(Boolean);
+    return parts.join(' ').trim();
+  }
+  return '';
+}
 
 /** Detects country/region/city/timezone from client IP (fire-and-forget, never blocks auth). */
 async function detectAndSaveUserLocation(user, req) {
@@ -217,6 +279,91 @@ router.post('/google', async (req, res) => {
   } catch (err) {
     console.error('[google]', err.message);
     fail(res, 400, 'Google Authentication Failed');
+  }
+});
+
+/* ---------- POST /apple ---------- */
+router.post('/apple', async (req, res) => {
+  try {
+    const identityToken = String(
+      req.body?.identityToken || req.body?.id_token || req.body?.token || ''
+    ).trim();
+    if (!identityToken) {
+      return fail(res, 400, 'Missing Apple identityToken');
+    }
+
+    let verified;
+    try {
+      verified = await verifyAppleIdentityToken(identityToken);
+    } catch (verifyErr) {
+      console.warn('[apple] token verification failed:', verifyErr.message);
+      return fail(res, 401, 'Invalid or expired Apple identity token');
+    }
+
+    const appleId = String(verified.sub || '').trim();
+    const tokenEmail = verified.email ? normEmail(verified.email) : '';
+    const bodyEmail = req.body?.email ? normEmail(req.body.email) : '';
+    const resolvedEmail = tokenEmail || bodyEmail;
+    const parsedName = parseAppleFullName(req.body?.fullName);
+
+    let user = await User.findOne({ appleId });
+    let isNew = false;
+
+    if (!user && resolvedEmail) {
+      user = await User.findOne({ email: resolvedEmail });
+      if (user && !user.appleId) {
+        user.appleId = appleId;
+      }
+    }
+
+    if (!user) {
+      isNew = true;
+      const fallbackEmail = resolvedEmail || `${appleId}@privaterelay.appleid.com`;
+      const fallbackName =
+        parsedName ||
+        (fallbackEmail.includes('@') && !fallbackEmail.endsWith('@privaterelay.appleid.com')
+          ? fallbackEmail.split('@')[0]
+          : 'Apple User');
+
+      user = await User.create({
+        name: fallbackName,
+        email: fallbackEmail,
+        appleId,
+        avatar: '/User.jpeg',
+        isVerified: true,
+        password: crypto.randomBytes(16).toString('hex'),
+      });
+    } else {
+      if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
+      if (!user.appleId) user.appleId = appleId;
+      if (parsedName && (!user.name || user.name === 'Apple User')) {
+        user.name = parsedName;
+      }
+    }
+
+    const token = signToken(user);
+    user.lastLogin = new Date();
+    await recordDeviceAndNotify(user, req, { isSignup: isNew });
+    await linkGuestSessionsToUser(user, req);
+    void detectAndSaveUserLocation(user, req);
+    if (isNew && user.email && !user.email.endsWith('@privaterelay.appleid.com')) {
+      void welcomeEmail(user.name, user.email).catch(() => {});
+    }
+
+    return res.status(200).json({
+      id: user._id,
+      name: user.name,
+      email: user.email,
+      avatar: user.avatar,
+      message: 'Apple Login Successful',
+      token,
+      role: user.role,
+      plan: resolveEffectivePlanId(user),
+      personalizations: user.personalizations,
+    });
+  } catch (err) {
+    console.error('[apple]', err.message);
+    return fail(res, 400, 'Apple Authentication Failed');
   }
 });
 

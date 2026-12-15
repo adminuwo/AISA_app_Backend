@@ -27,6 +27,7 @@ const userSchema = new mongoose.Schema(
     name: { type: String, required: true },
     email: { type: String, required: true, unique: true },
     password: { type: String, required: true },
+    appleId: { type: String, default: undefined, index: true },
     isVerified: { type: Boolean, default: false },
     avatar: { type: String, default: '/User.jpeg' },
     agents: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Agent' }],

@@ -45,7 +45,8 @@ app.use((req, res, next) => {
     const status = res.statusCode;
     const level = status >= 500 ? 'ERROR' : status >= 400 ? 'WARN' : 'INFO';
     const who = req.user?.email || req.headers['x-device-fingerprint'] || 'anon';
-    console.log(`[${new Date().toISOString()}] [${level}] ${req.method} ${req.originalUrl} -> ${status} (${ms}ms) [${who}]`);
+    const safeUrl = String(req.originalUrl || '').replace(/([?&]token)=[^&]+/gi, '$1=[REDACTED]');
+    console.log(`[${new Date().toISOString()}] [${level}] ${req.method} ${safeUrl} -> ${status} (${ms}ms) [${who}]`);
   });
   next();
 });

@@ -1,11 +1,17 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import axios from 'axios';
 import jwt from 'jsonwebtoken';
 import { Router } from 'express';
 import { env } from '../config/env.js';
 import {
+  APPLE_IAP_PRODUCTS,
+  GST_PERCENT,
   PLANS,
   VOICE_TOPUP_ADDON,
+  computeGstPricing,
   getPlanConfig,
   getPublicPlanCatalog,
 } from '../config/plans.js';
@@ -17,6 +23,13 @@ import { sendPaymentReceiptEmail } from '../services/email.service.js';
 import { escapeHtml } from '../utils/helpers.js';
 
 const router = Router();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const AISA_LOGO_PATH = path.resolve(__dirname, '../../assets/aisa-logo.png');
+
+const formatInrText = (val) => {
+  const num = Number(val) || 0;
+  return Number.isInteger(num) ? num.toLocaleString('en-IN') : num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
 
 function isRazorpayConfigured() {
   return Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET);
@@ -39,35 +52,47 @@ function timingSafeEqualHex(a, b) {
 function resolveOrderItem(planIdRaw, billingCycleRaw) {
   const id = String(planIdRaw || '').trim().toLowerCase();
   if (id === VOICE_TOPUP_ADDON.id || id === 'voice_topup') {
+    const pricing = computeGstPricing(VOICE_TOPUP_ADDON.priceInr);
     return {
       planId: VOICE_TOPUP_ADDON.id,
       itemType: 'voice_topup',
       billingCycle: 'one_time',
-      amountInr: VOICE_TOPUP_ADDON.priceInr,
-      amountPaise: VOICE_TOPUP_ADDON.priceInr * 100,
+      baseInr: pricing.baseInr,
+      basePaise: pricing.basePaise,
+      gstInr: pricing.gstInr,
+      gstPaise: pricing.gstPaise,
+      gstPercent: pricing.gstPercent,
+      amountInr: pricing.totalInr,
+      amountPaise: pricing.totalPaise,
       durationDays: 0,
       name: VOICE_TOPUP_ADDON.name,
-      description: VOICE_TOPUP_ADDON.description,
+      description: `${VOICE_TOPUP_ADDON.name} (incl. 18% GST)`,
     };
   }
 
   if (id !== 'plus' && id !== 'pro') return null;
   const plan = PLANS[id];
   const cycle = String(billingCycleRaw || 'monthly').trim().toLowerCase() === 'yearly' ? 'yearly' : 'monthly';
-  const amountInr = cycle === 'yearly' ? plan.yearlyPriceInr : plan.monthlyPriceInr;
+  const baseInr = cycle === 'yearly' ? plan.yearlyPriceInr : plan.monthlyPriceInr;
+  const pricing = computeGstPricing(baseInr);
   const durationDays = cycle === 'yearly' ? 365 : 30;
   return {
     planId: plan.id,
     itemType: 'plan',
     billingCycle: cycle,
-    amountInr,
-    amountPaise: amountInr * 100,
+    baseInr: pricing.baseInr,
+    basePaise: pricing.basePaise,
+    gstInr: pricing.gstInr,
+    gstPaise: pricing.gstPaise,
+    gstPercent: pricing.gstPercent,
+    amountInr: pricing.totalInr,
+    amountPaise: pricing.totalPaise,
     durationDays,
     name: `${plan.name} (${cycle === 'yearly' ? 'Yearly' : 'Monthly'})`,
     description:
       cycle === 'yearly'
-        ? `${plan.name} — 365 Days Access (Save 16%)`
-        : `${plan.name} — 30 Days Access`,
+        ? `${plan.name} — 365 Days Access (incl. 18% GST)`
+        : `${plan.name} — 30 Days Access (incl. 18% GST)`,
   };
 }
 
@@ -79,6 +104,13 @@ function signCheckoutBridgeToken({ orderId, userId }) {
   );
 }
 
+function getPublicLogoUrl(apiBase) {
+  const isPrivateHost = /^https?:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.)/i.test(apiBase || '');
+  if (isPrivateHost) {
+    return 'https://aisa24-backend.prouddune-b42384ed.centralindia.azurecontainerapps.io/api/billing/logo';
+  }
+  return `${apiBase}/api/billing/logo`;
+}
 function getPublicApiBaseUrl(req) {
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
     .split(',')[0]
@@ -167,7 +199,11 @@ export async function fulfillPaidOrder({ orderId, paymentId, signature = '' }) {
 
   void sendPaymentReceiptEmail(user.email, user.name, {
     itemName,
-    amountInr: Math.round(payment.amountPaise / 100),
+    invoiceNumber: payment.invoiceNumber || '',
+    baseAmountInr: payment.baseAmountPaise ? Number((payment.baseAmountPaise / 100).toFixed(2)) : undefined,
+    gstInr: payment.gstPaise ? Number((payment.gstPaise / 100).toFixed(2)) : undefined,
+    gstPercent: payment.gstPercent || GST_PERCENT,
+    amountInr: Number(((payment.amountPaise || 0) / 100).toFixed(2)),
     billingCycle: payment.billingCycle,
     paymentId,
     expiresAt: newExpiresAt,
@@ -233,12 +269,21 @@ export async function revokeRefundedPayment({ paymentId = '', orderId = '', refu
   return { alreadyHandled: false, payment };
 }
 
+/* GET /api/billing/logo — Public AISA™ brand logo for Razorpay Checkout */
+router.get('/logo', (_req, res) => {
+  if (!fs.existsSync(AISA_LOGO_PATH)) return res.status(404).end();
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  return res.sendFile(AISA_LOGO_PATH);
+});
+
 /* GET /api/billing/plans — Public catalog + current user's usage & plan if logged in */
 router.get('/plans', optionalVerifyToken, async (req, res) => {
   try {
     const current = req.user ? getEffectiveUsage(req.user) : null;
     return res.json({
       currency: 'INR',
+      gstPercent: GST_PERCENT,
       razorpayConfigured: isRazorpayConfigured(),
       razorpayKeyId: env.RAZORPAY_KEY_ID || '',
       plans: getPublicPlanCatalog(),
@@ -282,7 +327,10 @@ router.get('/history', verifyToken, async (req, res) => {
         planId: p.planId,
         itemType: p.itemType,
         billingCycle: p.billingCycle,
-        amountInr: Math.round((p.amountPaise || 0) / 100),
+        provider: p.provider || 'razorpay',
+        baseAmountInr: p.baseAmountPaise ? Number((p.baseAmountPaise / 100).toFixed(2)) : undefined,
+        gstInr: p.gstPaise ? Number((p.gstPaise / 100).toFixed(2)) : undefined,
+        amountInr: Number(((p.amountPaise || 0) / 100).toFixed(2)),
         currency: p.currency || 'INR',
         razorpayOrderId: p.razorpayOrderId,
         razorpayPaymentId: p.razorpayPaymentId,
@@ -349,22 +397,31 @@ router.post('/create-order', verifyToken, async (req, res) => {
       planId: item.planId,
       itemType: item.itemType,
       billingCycle: item.billingCycle,
+      provider: 'razorpay',
+      baseAmountPaise: item.basePaise,
+      gstPaise: item.gstPaise,
+      gstPercent: item.gstPercent,
       amountPaise: item.amountPaise,
       currency: order.currency || 'INR',
       razorpayOrderId: order.id,
       status: 'created',
-      notes: { receipt, itemName: item.name },
+      notes: { receipt, itemName: item.name, baseInr: item.baseInr, gstInr: item.gstInr },
     });
 
+    const apiBase = getPublicApiBaseUrl(req);
     const checkoutToken = signCheckoutBridgeToken({ orderId: order.id, userId: req.user.id });
-    const checkoutUrl = `${getPublicApiBaseUrl(req)}/api/billing/checkout/${encodeURIComponent(
+    const checkoutUrl = `${apiBase}/api/billing/checkout/${encodeURIComponent(
       order.id
     )}?token=${encodeURIComponent(checkoutToken)}`;
+    const logoUrl = getPublicLogoUrl(apiBase);
 
     return res.json({
       keyId: env.RAZORPAY_KEY_ID,
       orderId: order.id,
       amount: item.amountPaise,
+      baseAmountInr: item.baseInr,
+      gstInr: item.gstInr,
+      gstPercent: item.gstPercent,
       amountInr: item.amountInr,
       currency: order.currency || 'INR',
       planId: item.planId,
@@ -372,6 +429,7 @@ router.post('/create-order', verifyToken, async (req, res) => {
       billingCycle: item.billingCycle,
       name: 'AISA™',
       description: item.description,
+      logoUrl,
       prefill: {
         name: req.user.name || '',
         email: req.user.email || '',
@@ -540,9 +598,230 @@ router.post('/webhook', async (req, res) => {
   }
 });
 
-/* GET /api/billing/checkout/:orderId?token=... — Mobile WebBrowser Razorpay Checkout Bridge */
+/* POST /api/billing/verify-apple — Server-side Apple App Store receipt verification (iOS IAP) */
+async function callAppleVerifyEndpoint(url, receiptData) {
+  const body = {
+    'receipt-data': receiptData,
+    'exclude-old-transactions': true,
+    ...(env.APPLE_SHARED_SECRET ? { password: env.APPLE_SHARED_SECRET } : {}),
+  };
+  const { data } = await axios.post(url, body, {
+    headers: { 'Content-Type': 'application/json' },
+    timeout: 15000,
+  });
+  return data;
+}
+
+router.post('/verify-apple', verifyToken, async (req, res) => {
+  try {
+    const receiptData = String(req.body?.receiptData || req.body?.receipt || '').trim();
+    const productId = String(req.body?.productId || '').trim();
+    const requestedTxId = String(req.body?.transactionId || '').trim();
+
+    if (!receiptData || !productId) {
+      return res.status(400).json({
+        code: 'MISSING_APPLE_RECEIPT',
+        error: 'receiptData and productId are required.',
+        message: 'receiptData and productId are required.',
+      });
+    }
+
+    const skuCfg = APPLE_IAP_PRODUCTS[productId];
+    if (!skuCfg) {
+      return res.status(400).json({
+        code: 'INVALID_APPLE_PRODUCT_ID',
+        error: 'Unsupported Apple productId.',
+        message: 'Unsupported Apple productId.',
+      });
+    }
+
+    // Apple's documented rule: verify against production first; retry sandbox ONLY on status 21007
+    let appleResp = await callAppleVerifyEndpoint(
+      'https://buy.itunes.apple.com/verifyReceipt',
+      receiptData
+    );
+    if (appleResp?.status === 21007) {
+      appleResp = await callAppleVerifyEndpoint(
+        'https://sandbox.itunes.apple.com/verifyReceipt',
+        receiptData
+      );
+    }
+
+    if (!appleResp || appleResp.status !== 0) {
+      return res.status(401).json({
+        code: 'APPLE_RECEIPT_INVALID',
+        appleStatus: appleResp?.status ?? -1,
+        error: 'Apple receipt verification failed.',
+        message: 'Apple receipt verification failed.',
+      });
+    }
+
+    const receiptBundleId = String(appleResp?.receipt?.bundle_id || '').trim();
+    if (receiptBundleId && receiptBundleId !== env.APPLE_BUNDLE_ID) {
+      return res.status(403).json({
+        code: 'APPLE_BUNDLE_MISMATCH',
+        error: 'Apple receipt does not belong to AISA™.',
+        message: 'Apple receipt does not belong to AISA™.',
+      });
+    }
+
+    const candidates = [
+      ...(Array.isArray(appleResp.latest_receipt_info) ? appleResp.latest_receipt_info : []),
+      ...(Array.isArray(appleResp.receipt?.in_app) ? appleResp.receipt.in_app : []),
+    ].filter((tx) => tx && tx.product_id === productId);
+
+    if (!candidates.length) {
+      return res.status(400).json({
+        code: 'APPLE_PRODUCT_NOT_IN_RECEIPT',
+        error: 'Purchased product not found in verified Apple receipt.',
+        message: 'Purchased product not found in verified Apple receipt.',
+      });
+    }
+
+    candidates.sort((a, b) => {
+      const aTime = Number(a.expires_date_ms || a.purchase_date_ms || 0);
+      const bTime = Number(b.expires_date_ms || b.purchase_date_ms || 0);
+      return bTime - aTime;
+    });
+
+    const matchedTx =
+      (requestedTxId && candidates.find((c) => String(c.transaction_id) === requestedTxId)) ||
+      candidates[0];
+
+    const txId = String(matchedTx.transaction_id || requestedTxId || '').trim();
+    const origTxId = String(matchedTx.original_transaction_id || txId).trim();
+    if (!txId) {
+      return res.status(400).json({ error: 'Missing transaction_id in verified Apple receipt' });
+    }
+
+    const appleExpiresMs = Number(matchedTx.expires_date_ms || 0);
+    if (skuCfg.itemType === 'plan' && appleExpiresMs > 0 && appleExpiresMs <= Date.now()) {
+      return res.status(400).json({
+        code: 'APPLE_SUBSCRIPTION_EXPIRED',
+        error: 'This Apple subscription has already expired.',
+        message: 'This Apple subscription has already expired.',
+      });
+    }
+
+    const appleOrderKey = `apple_${origTxId}_${txId}`;
+    const existingPaid = await Payment.findOne({ razorpayOrderId: appleOrderKey, status: 'paid' });
+    if (existingPaid) {
+      const freshUser = await User.findById(req.user.id).select('-password');
+      const usageSummary = getEffectiveUsage(freshUser);
+      return res.json({
+        success: true,
+        alreadyPaid: true,
+        plan: usageSummary.planId,
+        subscription: freshUser.subscription,
+        usageSummary,
+        transactionId: txId,
+      });
+    }
+
+    const pricing = computeGstPricing(skuCfg.baseInr);
+    const now = new Date();
+    const newExpiresAt =
+      skuCfg.itemType === 'plan'
+        ? appleExpiresMs > Date.now()
+          ? new Date(appleExpiresMs)
+          : new Date(now.getTime() + skuCfg.durationDays * 24 * 60 * 60 * 1000)
+        : null;
+
+    await Payment.findOneAndUpdate(
+      { razorpayOrderId: appleOrderKey },
+      {
+        $setOnInsert: {
+          userId: req.user.id,
+          planId: skuCfg.planId,
+          itemType: skuCfg.itemType,
+          billingCycle: skuCfg.billingCycle,
+          provider: 'apple_iap',
+          baseAmountPaise: pricing.basePaise,
+          gstPaise: pricing.gstPaise,
+          gstPercent: pricing.gstPercent,
+          amountPaise: pricing.totalPaise,
+          currency: 'INR',
+          razorpayOrderId: appleOrderKey,
+          razorpayPaymentId: txId,
+          razorpaySignature: 'apple_receipt_verified',
+          status: 'paid',
+          paidAt: now,
+          expiresAt: newExpiresAt,
+          notes: {
+            itemName: skuCfg.name,
+            productId,
+            originalTransactionId: origTxId,
+            environment: appleResp.environment || 'Production',
+          },
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    const user = await User.findById(req.user.id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    if (skuCfg.itemType === 'voice_topup') {
+      await User.updateOne(
+        { _id: user._id },
+        { $inc: { 'usage.bonusVoiceSeconds': VOICE_TOPUP_ADDON.bonusSeconds } }
+      );
+    } else {
+      const isUpgradeChange = user.plan !== skuCfg.planId;
+      const updateSet = {
+        plan: skuCfg.planId,
+        'subscription.billingCycle': skuCfg.billingCycle,
+        'subscription.status': 'active',
+        'subscription.startedAt': now,
+        'subscription.expiresAt': newExpiresAt,
+        'subscription.lastOrderId': appleOrderKey,
+        'subscription.lastPaymentId': txId,
+      };
+      if (isUpgradeChange) {
+        updateSet['usage.monthlyUploadCount'] = 0;
+        updateSet['usage.monthlyVoiceSecondsUsed'] = 0;
+        updateSet['usage.monthlyResetKey'] = getIstMonthKey(now);
+      }
+      await User.updateOne({ _id: user._id }, { $set: updateSet });
+    }
+
+    const freshUser = await User.findById(user._id).select('-password');
+    const usageSummary = getEffectiveUsage(freshUser);
+
+    void sendPaymentReceiptEmail(user.email, user.name, {
+      itemName: `${skuCfg.name} (App Store)`,
+      amountInr: pricing.totalInr,
+      billingCycle: skuCfg.billingCycle,
+      paymentId: txId,
+      expiresAt: newExpiresAt,
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      alreadyPaid: false,
+      plan: usageSummary.planId,
+      subscription: freshUser.subscription,
+      usageSummary,
+      transactionId: txId,
+    });
+  } catch (err) {
+    console.error('[billing.verify-apple]', err?.message || err);
+    return res.status(502).json({
+      error: 'Unable to verify Apple purchase right now. Please try restoring purchases.',
+      message: 'Unable to verify Apple purchase right now. Please try restoring purchases.',
+    });
+  }
+});
+
+/* GET /api/billing/checkout/:orderId?token=... — Mobile In-App WebView / WebBrowser Razorpay Checkout Bridge */
 router.get('/checkout/:orderId', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
     const token = String(req.query.token || '').trim();
     const orderId = String(req.params.orderId || '').trim();
     if (!token || !orderId || !isRazorpayConfigured()) {
@@ -568,8 +847,15 @@ router.get('/checkout/:orderId', async (req, res) => {
       return res.status(404).send('<h2>Order not found.</h2>');
     }
 
+    const apiBase = getPublicApiBaseUrl(req);
+    const logoUrl = getPublicLogoUrl(apiBase);
     const itemName = payment.notes?.itemName || `AISA™ ${payment.planId}`;
-    const amountInr = Math.round((payment.amountPaise || 0) / 100);
+    const totalInr = Number(((payment.amountPaise || 0) / 100).toFixed(2));
+    const baseInr = payment.baseAmountPaise
+      ? Number((payment.baseAmountPaise / 100).toFixed(2))
+      : totalInr;
+    const gstInr = payment.gstPaise ? Number((payment.gstPaise / 100).toFixed(2)) : 0;
+
     const payload = JSON.stringify({
       key: env.RAZORPAY_KEY_ID,
       amount: payment.amountPaise,
@@ -577,6 +863,7 @@ router.get('/checkout/:orderId', async (req, res) => {
       orderId,
       name: 'AISA™',
       description: itemName,
+      image: logoUrl,
       prefill: { name: user.name || '', email: user.email || '' },
       token,
       planId: payment.planId,
@@ -591,12 +878,14 @@ router.get('/checkout/:orderId', async (req, res) => {
   <title>AISA™ Secure Checkout</title>
   <style>
     body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:linear-gradient(180deg,#f5f3ff,#eef2ff);color:#0f172a;padding:20px;box-sizing:border-box}
-    .card{width:100%;max-width:400px;background:#fff;border-radius:20px;padding:28px 24px;box-shadow:0 16px 40px rgba(79,70,229,.12);text-align:center}
-    .badge{display:inline-block;padding:4px 12px;border-radius:999px;background:#eef2ff;color:#4f46e5;font-size:12px;font-weight:700;margin-bottom:10px}
-    h1{margin:0 0 6px;font-size:20px}
-    p{margin:0 0 18px;font-size:14px;color:#475569;line-height:1.5}
-    .price{font-size:32px;font-weight:800;color:#4f46e5;margin:8px 0 18px}
-    .btn{display:inline-block;width:100%;box-sizing:border-box;padding:13px 18px;border:none;border-radius:12px;background:#4f46e5;color:#fff;font-size:15px;font-weight:700;cursor:pointer;text-decoration:none}
+    .card{width:100%;max-width:400px;background:#fff;border-radius:22px;padding:26px 22px;box-shadow:0 16px 40px rgba(79,70,229,.12);text-align:center}
+    .logo{width:54px;height:54px;border-radius:14px;object-fit:contain;margin-bottom:8px}
+    .badge{display:inline-block;padding:4px 12px;border-radius:999px;background:#eef2ff;color:#4f46e5;font-size:11.5px;font-weight:700;margin-bottom:8px}
+    h1{margin:0 0 6px;font-size:19px}
+    p{margin:0 0 16px;font-size:13.5px;color:#475569;line-height:1.5}
+    .price{font-size:30px;font-weight:900;color:#4f46e5;margin:6px 0 4px}
+    .gst{font-size:12px;color:#059669;font-weight:600;margin-bottom:16px}
+    .btn{display:inline-block;width:100%;box-sizing:border-box;padding:13px 18px;border:none;border-radius:13px;background:#4f46e5;color:#fff;font-size:15px;font-weight:700;cursor:pointer;text-decoration:none}
     .btn.secondary{background:#f1f5f9;color:#334155;margin-top:10px}
     .ok{color:#059669;font-weight:700}
     .err{color:#dc2626;font-weight:600}
@@ -604,9 +893,15 @@ router.get('/checkout/:orderId', async (req, res) => {
 </head>
 <body>
   <div class="card">
-    <div class="badge">AISA™ Secure Payment</div>
+    <img class="logo" src="${escapeHtml(logoUrl)}" alt="AISA™" onerror="this.style.display='none'" />
+    <div><span class="badge">AISA™ Secure Payment</span></div>
     <h1>${escapeHtml(itemName)}</h1>
-    <div class="price">₹${escapeHtml(String(amountInr))}</div>
+    <div class="price">₹${escapeHtml(formatInrText(totalInr))}</div>
+    ${
+      gstInr > 0
+        ? `<div class="gst">Base ₹${escapeHtml(formatInrText(baseInr))} + 18% GST ₹${escapeHtml(formatInrText(gstInr))}</div>`
+        : ''
+    }
     <p id="status">Opening Razorpay checkout...</p>
     <button id="payBtn" class="btn" onclick="openCheckout()">Pay Now with UPI / Card</button>
     <a id="returnBtn" class="btn secondary" href="aimall://plans" style="display:none">Return to AISA™ App</a>
@@ -618,13 +913,31 @@ router.get('/checkout/:orderId', async (req, res) => {
     const payBtn = document.getElementById('payBtn');
     const returnBtn = document.getElementById('returnBtn');
 
-    function showSuccess() {
+    function notifyNative(msg) {
+      try {
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(JSON.stringify(msg));
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    function showSuccess(verifiedData) {
       statusEl.className = 'ok';
-      statusEl.textContent = 'Payment confirmed! Your AISA™ upgrade is active. You can return to the app now.';
+      statusEl.textContent = 'Payment confirmed! Activating your AISA™ plan...';
       payBtn.style.display = 'none';
-      returnBtn.href = 'aimall://plans?payment=success&plan=' + encodeURIComponent(cfg.planId);
-      returnBtn.style.display = 'inline-block';
-      setTimeout(function () { window.location.href = returnBtn.href; }, 900);
+      const sentToApp = notifyNative({
+        type: 'PAYMENT_SUCCESS',
+        planId: cfg.planId,
+        orderId: cfg.orderId,
+        paymentId: verifiedData && verifiedData.paymentId ? verifiedData.paymentId : '',
+      });
+      if (!sentToApp) {
+        returnBtn.href = 'aimall://plans?payment=success&plan=' + encodeURIComponent(cfg.planId);
+        returnBtn.style.display = 'inline-block';
+        setTimeout(function () { window.location.href = returnBtn.href; }, 800);
+      }
     }
 
     function openCheckout() {
@@ -641,6 +954,7 @@ router.get('/checkout/:orderId', async (req, res) => {
         currency: cfg.currency,
         name: cfg.name,
         description: cfg.description,
+        image: cfg.image,
         order_id: cfg.orderId,
         prefill: cfg.prefill,
         theme: { color: '#5555ff' },
@@ -659,25 +973,29 @@ router.get('/checkout/:orderId', async (req, res) => {
             });
             const data = await resp.json();
             if (!resp.ok || !data.success) throw new Error(data.error || 'Verification failed');
-            showSuccess();
+            showSuccess(data);
           } catch (e) {
             statusEl.className = 'err';
-            statusEl.textContent = e.message || 'Verification failed. Your payment will sync automatically.';
+            statusEl.textContent = e.message || 'Verification pending. Your payment will sync automatically.';
+            notifyNative({ type: 'PAYMENT_ERROR', message: statusEl.textContent });
             returnBtn.style.display = 'inline-block';
           }
         },
         modal: {
           ondismiss: function () {
             statusEl.textContent = 'Payment cancelled. Tap Pay Now to retry or close this window.';
-            returnBtn.href = 'aimall://plans?payment=cancelled';
-            returnBtn.style.display = 'inline-block';
+            const sentToApp = notifyNative({ type: 'PAYMENT_CANCELLED' });
+            if (!sentToApp) {
+              returnBtn.href = 'aimall://plans?payment=cancelled';
+              returnBtn.style.display = 'inline-block';
+            }
           },
         },
       });
       rzp.open();
     }
 
-    window.addEventListener('load', function () { setTimeout(openCheckout, 250); });
+    window.addEventListener('load', function () { setTimeout(openCheckout, 200); });
   </script>
 </body>
 </html>`);

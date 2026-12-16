@@ -86,12 +86,81 @@ export const PLANS = {
   },
 };
 
+export const GST_PERCENT = 18;
+export const GST_RATE = GST_PERCENT / 100;
+
+export function computeGstPricing(baseInr) {
+  const safeBase = Math.max(0, Number(baseInr) || 0);
+  const basePaise = Math.round(safeBase * 100);
+  const gstPaise = Math.round(basePaise * GST_RATE);
+  const totalPaise = basePaise + gstPaise;
+  return {
+    baseInr: Number((basePaise / 100).toFixed(2)),
+    basePaise,
+    gstPercent: GST_PERCENT,
+    gstPaise,
+    gstInr: Number((gstPaise / 100).toFixed(2)),
+    totalPaise,
+    totalInr: Number((totalPaise / 100).toFixed(2)),
+  };
+}
+
 export const VOICE_TOPUP_ADDON = {
   id: 'voice_topup_30',
   name: 'Voice Top-Up (+30 Mins)',
   priceInr: 49,
+  ...computeGstPricing(49),
   bonusSeconds: 1800, // 30 mins
+  appleProductId: 'aisa_voice_topup_30',
   description: 'Add 30 extra minutes of Live Voice, Speaker TTS & Mic transcription (never expires).',
+};
+
+export const APPLE_IAP_PRODUCTS = {
+  aisa_plus_monthly: {
+    productId: 'aisa_plus_monthly',
+    planId: 'plus',
+    itemType: 'plan',
+    billingCycle: 'monthly',
+    durationDays: 30,
+    baseInr: 99,
+    name: 'AISA™ Plus (Monthly)',
+  },
+  aisa_plus_yearly: {
+    productId: 'aisa_plus_yearly',
+    planId: 'plus',
+    itemType: 'plan',
+    billingCycle: 'yearly',
+    durationDays: 365,
+    baseInr: 999,
+    name: 'AISA™ Plus (Yearly)',
+  },
+  aisa_pro_monthly: {
+    productId: 'aisa_pro_monthly',
+    planId: 'pro',
+    itemType: 'plan',
+    billingCycle: 'monthly',
+    durationDays: 30,
+    baseInr: 299,
+    name: 'AISA™ Pro (Monthly)',
+  },
+  aisa_pro_yearly: {
+    productId: 'aisa_pro_yearly',
+    planId: 'pro',
+    itemType: 'plan',
+    billingCycle: 'yearly',
+    durationDays: 365,
+    baseInr: 2999,
+    name: 'AISA™ Pro (Yearly)',
+  },
+  aisa_voice_topup_30: {
+    productId: 'aisa_voice_topup_30',
+    planId: 'voice_topup_30',
+    itemType: 'voice_topup',
+    billingCycle: 'one_time',
+    durationDays: 0,
+    baseInr: 49,
+    name: 'Voice Top-Up (+30 Mins)',
+  },
 };
 
 export const GUEST_LIMITS = {
@@ -111,24 +180,39 @@ export function getPlanConfig(planId) {
 }
 
 export function getPublicPlanCatalog() {
-  return [PLANS.free, PLANS.plus, PLANS.pro].map((p) => ({
-    id: p.id,
-    name: p.name,
-    badge: p.badge,
-    tagline: p.tagline,
-    monthlyPriceInr: p.monthlyPriceInr,
-    yearlyPriceInr: p.yearlyPriceInr,
-    originalMonthlyPriceInr: p.originalMonthlyPriceInr,
-    limits: {
-      dailyChats: p.limits.dailyChats,
-      unlimitedLabel: p.id !== 'free',
-      monthlyUploads: p.limits.monthlyUploads,
-      monthlyVoiceMinutes: Math.round(p.limits.monthlyVoiceSeconds / 60),
-      maxMemories: p.limits.maxMemories,
-      pastChatsEnabled: p.limits.pastChatsEnabled,
-      voiceCount: p.limits.allowedVoiceIds.length,
-      premiumAgents: p.limits.premiumAgents,
-    },
-    features: p.features,
-  }));
+  return [PLANS.free, PLANS.plus, PLANS.pro].map((p) => {
+    const monthlyGst = computeGstPricing(p.monthlyPriceInr);
+    const yearlyGst = computeGstPricing(p.yearlyPriceInr);
+    return {
+      id: p.id,
+      name: p.name,
+      badge: p.badge,
+      tagline: p.tagline,
+      monthlyPriceInr: p.monthlyPriceInr,
+      yearlyPriceInr: p.yearlyPriceInr,
+      originalMonthlyPriceInr: p.originalMonthlyPriceInr,
+      gstPercent: GST_PERCENT,
+      monthlyGstInr: monthlyGst.gstInr,
+      monthlyTotalInr: monthlyGst.totalInr,
+      yearlyGstInr: yearlyGst.gstInr,
+      yearlyTotalInr: yearlyGst.totalInr,
+      appleProductIds:
+        p.id === 'plus'
+          ? { monthly: 'aisa_plus_monthly', yearly: 'aisa_plus_yearly' }
+          : p.id === 'pro'
+            ? { monthly: 'aisa_pro_monthly', yearly: 'aisa_pro_yearly' }
+            : null,
+      limits: {
+        dailyChats: p.limits.dailyChats,
+        unlimitedLabel: p.id !== 'free',
+        monthlyUploads: p.limits.monthlyUploads,
+        monthlyVoiceMinutes: Math.round(p.limits.monthlyVoiceSeconds / 60),
+        maxMemories: p.limits.maxMemories,
+        pastChatsEnabled: p.limits.pastChatsEnabled,
+        voiceCount: p.limits.allowedVoiceIds.length,
+        premiumAgents: p.limits.premiumAgents,
+      },
+      features: p.features,
+    };
+  });
 }

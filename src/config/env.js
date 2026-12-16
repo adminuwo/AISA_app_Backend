@@ -49,6 +49,8 @@ export const env = {
   RAZORPAY_KEY_ID: clean(process.env.RAZORPAY_KEY_ID) || '',
   RAZORPAY_KEY_SECRET: clean(process.env.RAZORPAY_KEY_SECRET) || '',
   RAZORPAY_WEBHOOK_SECRET: clean(process.env.RAZORPAY_WEBHOOK_SECRET) || '',
+  APPLE_SHARED_SECRET: clean(process.env.APPLE_SHARED_SECRET) || '',
+  APPLE_BUNDLE_ID: clean(process.env.APPLE_BUNDLE_ID) || 'com.uwo.aisa',
 };
 
 export const isProd = env.NODE_ENV === 'production';

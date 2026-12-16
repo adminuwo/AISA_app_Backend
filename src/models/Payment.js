@@ -14,6 +14,14 @@ const paymentSchema = new mongoose.Schema(
     planId: { type: String, required: true }, // 'plus' | 'pro' | 'voice_topup_30'
     itemType: { type: String, enum: ['plan', 'voice_topup'], default: 'plan' },
     billingCycle: { type: String, enum: ['monthly', 'yearly', 'one_time'], default: 'monthly' },
+    provider: {
+      type: String,
+      enum: ['razorpay', 'apple_iap', 'google_play'],
+      default: 'razorpay',
+    },
+    baseAmountPaise: { type: Number, default: 0 },
+    gstPaise: { type: Number, default: 0 },
+    gstPercent: { type: Number, default: 18 },
     amountPaise: { type: Number, required: true },
     currency: { type: String, default: 'INR' },
     razorpayOrderId: { type: String, required: true, unique: true, index: true },

@@ -107,7 +107,7 @@ function signCheckoutBridgeToken({ orderId, userId }) {
 function getPublicLogoUrl(apiBase) {
   const isPrivateHost = /^https?:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.)/i.test(apiBase || '');
   if (isPrivateHost) {
-    return 'https://aisa24-backend.prouddune-b42384ed.centralindia.azurecontainerapps.io/api/billing/logo';
+    return 'https://api.aisa24.com/api/billing/logo';
   }
   return `${apiBase}/api/billing/logo`;
 }

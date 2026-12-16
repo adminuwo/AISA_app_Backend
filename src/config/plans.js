@@ -119,6 +119,44 @@ export const VOICE_TOPUP_ADDON = {
 };
 
 export const APPLE_IAP_PRODUCTS = {
+  // Reused Approved App Store Connect subscription SKUs (exact case-sensitive IDs)
+  aisa_creator: {
+    productId: 'aisa_creator',
+    planId: 'plus',
+    itemType: 'plan',
+    billingCycle: 'monthly',
+    durationDays: 30,
+    baseInr: 99,
+    name: 'AISA™ Plus (Monthly)',
+  },
+  aisa_creator_yearly: {
+    productId: 'aisa_creator_yearly',
+    planId: 'plus',
+    itemType: 'plan',
+    billingCycle: 'yearly',
+    durationDays: 365,
+    baseInr: 999,
+    name: 'AISA™ Plus (Yearly)',
+  },
+  Aisa_Startup: {
+    productId: 'Aisa_Startup',
+    planId: 'pro',
+    itemType: 'plan',
+    billingCycle: 'monthly',
+    durationDays: 30,
+    baseInr: 299,
+    name: 'AISA™ Pro (Monthly)',
+  },
+  aisa_startup_yearly: {
+    productId: 'aisa_startup_yearly',
+    planId: 'pro',
+    itemType: 'plan',
+    billingCycle: 'yearly',
+    durationDays: 365,
+    baseInr: 2999,
+    name: 'AISA™ Pro (Yearly)',
+  },
+  // Aliases kept for backward compatibility
   aisa_plus_monthly: {
     productId: 'aisa_plus_monthly',
     planId: 'plus',
@@ -201,9 +239,9 @@ export function getPublicPlanCatalog() {
       yearlyTotalInr: yearlyGst.totalInr,
       appleProductIds:
         p.id === 'plus'
-          ? { monthly: 'aisa_plus_monthly', yearly: 'aisa_plus_yearly' }
+          ? { monthly: 'aisa_creator', yearly: 'aisa_creator_yearly' }
           : p.id === 'pro'
-            ? { monthly: 'aisa_pro_monthly', yearly: 'aisa_pro_yearly' }
+            ? { monthly: 'Aisa_Startup', yearly: 'aisa_startup_yearly' }
             : null,
       limits: {
         dailyChats: p.limits.dailyChats,

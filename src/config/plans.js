@@ -114,7 +114,7 @@ export const VOICE_TOPUP_ADDON = {
   priceInr: 49,
   ...computeGstPricing(49),
   bonusSeconds: 1800, // 30 mins
-  appleProductId: 'aisa_voice_topup_30',
+  appleProductId: 'aisa_voice_topup',
   description: 'Add 30 extra minutes of Live Voice, Speaker TTS & Mic transcription (never expires).',
 };
 
@@ -192,6 +192,15 @@ export const APPLE_IAP_PRODUCTS = {
     durationDays: 365,
     baseInr: 2999,
     name: 'AISA™ Pro (Yearly)',
+  },
+  aisa_voice_topup: {
+    productId: 'aisa_voice_topup',
+    planId: 'voice_topup_30',
+    itemType: 'voice_topup',
+    billingCycle: 'one_time',
+    durationDays: 0,
+    baseInr: 49,
+    name: 'Voice Top-Up (+30 Mins)',
   },
   aisa_voice_topup_30: {
     productId: 'aisa_voice_topup_30',

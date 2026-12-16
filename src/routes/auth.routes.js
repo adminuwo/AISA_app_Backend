@@ -33,8 +33,10 @@ const APPLE_ALLOWED_AUDIENCES = Array.from(
   new Set(
     [
       'com.uwo.aisa',
+      'com.uwo.aisa.web',
       'host.exp.Exponent',
       ...(process.env.APPLE_CLIENT_ID ? [process.env.APPLE_CLIENT_ID.trim()] : []),
+      ...(process.env.APPLE_WEB_CLIENT_ID ? [process.env.APPLE_WEB_CLIENT_ID.trim()] : []),
     ].filter(Boolean)
   )
 );
@@ -94,7 +96,11 @@ function parseAppleFullName(fullName) {
   if (!fullName) return '';
   if (typeof fullName === 'string') return fullName.trim();
   if (typeof fullName === 'object') {
-    const parts = [fullName.givenName, fullName.middleName, fullName.familyName]
+    const parts = [
+      fullName.givenName || fullName.firstName,
+      fullName.middleName,
+      fullName.familyName || fullName.lastName,
+    ]
       .map((p) => String(p || '').trim())
       .filter(Boolean);
     return parts.join(' ').trim();

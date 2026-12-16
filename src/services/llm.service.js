@@ -6,6 +6,8 @@ import ChatSession from '../models/ChatSession.js';
 import User from '../models/User.js';
 import { getPlanConfig } from '../config/plans.js';
 import { resolveEffectivePlanId } from './usage.service.js';
+import { getLiveDateTimeBlock } from './realtime.service.js';
+import { downloadBlobAsBuffer, getSignedBlobUrl } from './azureBlob.service.js';
 import { AppError } from '../utils/AppError.js';
 
 const MAX_DOC_CHARS = 36000;
@@ -40,6 +42,12 @@ const PAST_CHAT_OVERVIEW_RE =
 
 const MEMORY_TRIGGER_RE =
   /\b(remember|don'?t forget|do not forget|save this|save\s*k[ae]?r(?:\s*ke)?\s*rakh\w*|save\s*kar\w*|save\s*rakh\w*|keep in mind|note that|forget|my name is|call me|i am\b|i'm\b|i work\b|i live\b|i study\b|i know\b|i use\b|i build\b|i want to build|i code in|i develop\b|i specialize|experienced in|familiar with|my skills?|my app|my website|my platform|my job|my role|my company|my startup|my business|my project|my secret|my code|my budget|my goal|my stack|my tech|my language|i prefer|i always|always reply|always use|never use|my team|my deadline|yaad rakh\w*|mera naam|mera project|mera budget|meri company|bhoolna mat|mujhe .+ aata)\b/i;
+
+const IMAGE_FOLLOWUP_RE =
+  /\b(image|photo|picture|pic|screenshot|screen|above|that|this|it|what else|zoom|read|text|number|price|amount|total|color|colour|name|detail|details|show|shown|visible|left|right|top|bottom|corner|background|person|object|table|chart|graph|diagram|code|error|receipt|bill|invoice|look|check|again|is there|how many|tell me more|explain|describe|translate|summarize|extract|list|kya hai|isme|is photo|is image|upar|dikha|likha|batao)\b/i;
+
+const UNRELATED_TOPIC_SWITCH_RE =
+  /^\s*(what is today'?s? date|today'?s? date|what is the weather|temperature of|bitcoin price|gold price|what are the latest|write a function)\b/i;
 
 /* ---------------- Prompt construction ---------------- */
 
@@ -182,10 +190,36 @@ export async function buildSystemInstruction({
   user,
   sessionSummary,
   documentContext,
+  sessionImagesMeta = [],
   pastChatsContext,
+  realtimeContext = '',
 }) {
   const base = systemInstruction || IDENTITY;
   const parts = [base];
+  parts.push(getLiveDateTimeBlock(user, { isVoiceMode }));
+  if (realtimeContext && String(realtimeContext).trim()) {
+    const cleanRt = String(realtimeContext).trim();
+    if (isVoiceMode) {
+      parts.push(
+        [
+          'LIVE REAL-TIME CONTEXT (trust this over your training knowledge cutoff; answer directly in 1-2 crisp spoken sentences under 35 words with NO URLs or markdown):',
+          cleanRt,
+        ].join('\n')
+      );
+    } else {
+      parts.push(
+        [
+          'LIVE REAL-TIME CONTEXT (retrieved right now — ALWAYS trust this over your training knowledge cutoff):',
+          '- Answer the user directly using the live data below and state the as-of date/time clearly.',
+          '- NEVER refuse with "I don\'t have real-time information" or "as of my last knowledge update" when relevant live data is provided below.',
+          '- Include clickable Markdown source links [Source Name](url) ONLY using URLs explicitly present in the context below (never invent URLs).',
+          '- Be transparent if the live context gives an international spot benchmark (noting India import duty / 3% GST / jeweller making charges apply to retail) or headlines without full article body; never fabricate missing numbers.',
+          '',
+          cleanRt,
+        ].join('\n')
+      );
+    }
+  }
   const userContext = buildUserContextBlock(user);
   if (userContext) parts.push(userContext);
   const memoriesBlock = buildSavedMemoriesBlock(user);
@@ -208,6 +242,12 @@ export async function buildSystemInstruction({
   if (documentContext && String(documentContext).trim()) {
     parts.push(
       `SESSION UPLOADED DOCUMENTS (files uploaded earlier in this chat — answer follow-up questions directly from this content without asking the user to re-upload):\n${String(documentContext).trim()}`
+    );
+  }
+  if (Array.isArray(sessionImagesMeta) && sessionImagesMeta.length > 0) {
+    const names = sessionImagesMeta.map((img) => img?.name || 'image').filter(Boolean).join(', ');
+    parts.push(
+      `SESSION UPLOADED IMAGES (stored in Azure Blob Storage and attached to this turn — inspect them directly to answer follow-up questions accurately without asking the user to re-upload): ${names}`
     );
   }
   if (!isVoiceMode && !hasFiles && !documentContext && !String(systemInstruction || '').includes('<aisa_clarify>')) parts.push(CLARIFYING_RULE);
@@ -347,6 +387,62 @@ export function selectRelevantDocumentContext(sessionDocuments, query, maxChars 
   }
 
   return sections.join('\n\n').slice(0, maxChars);
+}
+
+/**
+ * Selects up to `maxImages` previously uploaded session images from Azure Blob Storage
+ * when the user asks a visual/follow-up question or is still early in the thread.
+ */
+export function selectRelevantSessionImages(
+  sessionImages,
+  query,
+  { recentHistoryLength = 0, maxImages = 2 } = {}
+) {
+  const imgs = toArray(sessionImages).filter((img) => img?.storagePath);
+  if (imgs.length === 0) return [];
+
+  const text = String(query || '').trim();
+  const isVisualFollowUp = IMAGE_FOLLOWUP_RE.test(text);
+  const isEarlyTurn = recentHistoryLength <= 6 && !UNRELATED_TOPIC_SWITCH_RE.test(text);
+  if (!isVisualFollowUp && !isEarlyTurn) return [];
+
+  return imgs.slice(-maxImages);
+}
+
+/**
+ * Resolves stored Azure Blob session images into Vision payloads using User Delegation SAS URLs
+ * with automatic binary buffer -> base64 fallback when SAS signing is unavailable.
+ */
+export async function hydrateSessionImagesForVision(selectedImages) {
+  const list = toArray(selectedImages).filter((img) => img?.storagePath);
+  if (list.length === 0) return [];
+
+  const resolved = await Promise.all(
+    list.map(async (img) => {
+      const mimeType = String(img.mimeType || 'image/jpeg').trim() || 'image/jpeg';
+      const signedUrl = await getSignedBlobUrl(img.storagePath);
+      if (signedUrl) {
+        return {
+          name: img.name || 'image',
+          mimeType,
+          storagePath: img.storagePath,
+          url: signedUrl,
+        };
+      }
+      const buf = await downloadBlobAsBuffer(img.storagePath);
+      if (buf) {
+        return {
+          name: img.name || 'image',
+          mimeType,
+          storagePath: img.storagePath,
+          base64Data: buf.toString('base64'),
+        };
+      }
+      return null;
+    })
+  );
+
+  return resolved.filter(Boolean);
 }
 
 /* ---------------- OpenAI ---------------- */
@@ -763,25 +859,34 @@ export async function generateReply({
   for (const d of resolvedDocs) {
     if (d?.promptBlock) userText += `\n\n${d.promptBlock}`;
   }
-  const imgs = toArray(images).filter((i) => i?.base64Data && String(i.mimeType || '').startsWith('image/'));
-  if (imgs.length) {
-    messages.push({
+  const imgs = toArray(images).filter(
+    (i) =>
+      (i?.base64Data && String(i.mimeType || '').startsWith('image/')) ||
+      (i?.url && String(i.url).startsWith('https://'))
+  );
+
+  const buildUserMessageWithImages = (imgList) => {
+    if (!imgList.length) return { role: 'user', content: userText };
+    return {
       role: 'user',
       content: [
         { type: 'text', text: userText },
-        ...imgs.map((i) => ({
+        ...imgList.map((i) => ({
           type: 'image_url',
           image_url: {
-            url: `data:${i.mimeType};base64,${String(i.base64Data).replace(/^data:[^;]+;base64,/, '')}`,
+            url: i.base64Data
+              ? `data:${i.mimeType || 'image/jpeg'};base64,${String(i.base64Data).replace(/^data:[^;]+;base64,/, '')}`
+              : i.url,
           },
         })),
       ],
-    });
-  } else {
-    messages.push({ role: 'user', content: userText });
-  }
+    };
+  };
+
+  messages.push(buildUserMessageWithImages(imgs));
 
   let lastErr;
+  let usedBlobBase64Fallback = false;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const { data } = await axios.post(
@@ -803,7 +908,29 @@ export async function generateReply({
       return reply;
     } catch (err) {
       lastErr = err;
-      if (err.response?.status === 429 && attempt < 2) {
+      const errStatus = err.response?.status;
+      const errMsg = String(err.response?.data?.error?.message || err.message || '');
+      if (
+        !usedBlobBase64Fallback &&
+        errStatus === 400 &&
+        imgs.some((i) => !i.base64Data && i.storagePath) &&
+        /download|url|timeout|invalid.*image/i.test(errMsg)
+      ) {
+        usedBlobBase64Fallback = true;
+        const inlineImgs = await Promise.all(
+          imgs.map(async (i) => {
+            if (i.base64Data || !i.storagePath) return i;
+            const buf = await downloadBlobAsBuffer(i.storagePath);
+            return buf ? { ...i, base64Data: buf.toString('base64') } : null;
+          })
+        );
+        const usable = inlineImgs.filter((i) => i?.base64Data || i?.url);
+        if (usable.length > 0) {
+          messages[messages.length - 1] = buildUserMessageWithImages(usable);
+          continue;
+        }
+      }
+      if (errStatus === 429 && attempt < 2) {
         await sleep(2000 * (attempt + 1));
         continue;
       }

@@ -21,6 +21,7 @@ export const PLANS = {
       allowedVoiceIds: [DEFAULT_VOICE_ID],
       premiumAgents: false,
       burstPerMinute: 10,
+      dailyWebSearches: 5,
     },
     features: [
       '10 AI chats every day (resets daily)',
@@ -48,6 +49,7 @@ export const PLANS = {
       allowedVoiceIds: ALL_VOICE_IDS,
       premiumAgents: false,
       burstPerMinute: 15,
+      dailyWebSearches: 25,
     },
     features: [
       'Unlimited* AI text chats in 19+ languages',
@@ -75,6 +77,7 @@ export const PLANS = {
       allowedVoiceIds: ALL_VOICE_IDS,
       premiumAgents: true,
       burstPerMinute: 25,
+      dailyWebSearches: 80,
     },
     features: [
       'Unlimited* Priority AI chats in 19+ languages',
@@ -211,6 +214,7 @@ export function getPublicPlanCatalog() {
         pastChatsEnabled: p.limits.pastChatsEnabled,
         voiceCount: p.limits.allowedVoiceIds.length,
         premiumAgents: p.limits.premiumAgents,
+        dailyWebSearches: p.limits.dailyWebSearches,
       },
       features: p.features,
     };

@@ -7,9 +7,11 @@ const messageSchema = new mongoose.Schema({
   timestamp: { type: Number, default: Date.now },
   attachments: [
     {
-      type: { type: String, enum: ['image', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'] },
+      type: { type: String, default: 'file' },
       url: String,
       name: String,
+      storagePath: { type: String, default: '' },
+      mimeType: { type: String, default: '' },
     },
   ],
   imageUrl: String,
@@ -22,6 +24,19 @@ const sessionDocumentSchema = new mongoose.Schema(
     mimeType: { type: String, default: '' },
     extractedText: { type: String, default: '' },
     charCount: { type: Number, default: 0 },
+    storagePath: { type: String, default: '' },
+    sizeBytes: { type: Number, default: 0 },
+    uploadedAt: { type: Number, default: Date.now },
+  },
+  { _id: false }
+);
+
+const sessionImageSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true },
+    mimeType: { type: String, default: 'image/jpeg' },
+    storagePath: { type: String, default: '' },
+    sizeBytes: { type: Number, default: 0 },
     uploadedAt: { type: Number, default: Date.now },
   },
   { _id: false }
@@ -48,6 +63,7 @@ const chatSessionSchema = new mongoose.Schema(
     summary: { type: String, default: '' },
     summarizedCount: { type: Number, default: 0 },
     sessionDocuments: [sessionDocumentSchema],
+    sessionImages: [sessionImageSchema],
   },
   { timestamps: true }
 );

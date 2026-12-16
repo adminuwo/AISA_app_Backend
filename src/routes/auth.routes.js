@@ -38,6 +38,20 @@ const APPLE_ALLOWED_AUDIENCES = Array.from(
     ].filter(Boolean)
   )
 );
+const GOOGLE_ALLOWED_AUDIENCES = Array.from(
+  new Set(
+    [
+      env.GOOGLE_CLIENT_ID,
+      env.GOOGLE_MOBILE_WEB_CLIENT_ID,
+      env.GOOGLE_ANDROID_CLIENT_ID,
+      env.GOOGLE_ANDROID_DEV_CLIENT_ID,
+      env.GOOGLE_IOS_CLIENT_ID,
+    ]
+      .flatMap((v) => String(v || '').split(','))
+      .map((v) => v.trim())
+      .filter(Boolean)
+  )
+);
 let appleJwksCache = { keys: [], fetchedAt: 0 };
 
 async function getApplePublicKeys(forceRefresh = false) {
@@ -216,7 +230,7 @@ router.post('/google', async (req, res) => {
 
     if (idToken) {
       try {
-        const audience = [env.GOOGLE_CLIENT_ID, env.GOOGLE_ANDROID_CLIENT_ID, env.GOOGLE_IOS_CLIENT_ID].filter(Boolean);
+        const audience = GOOGLE_ALLOWED_AUDIENCES;
         const ticket = await new OAuth2Client(env.GOOGLE_CLIENT_ID).verifyIdToken({ idToken, audience });
         const p = ticket.getPayload();
         email = p?.email;

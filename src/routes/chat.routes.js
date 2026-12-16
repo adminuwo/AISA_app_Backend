@@ -7,17 +7,30 @@ import { env } from '../config/env.js';
 import { optionalVerifyToken, verifyToken } from '../middleware/auth.js';
 import {
   checkChatAndMediaQuota,
+  getClientIp,
   recordChatAndMediaUsage,
 } from '../services/usage.service.js';
+import { fetchRealtimeContext, isLikelyRealtimeFollowUp } from '../services/realtime.service.js';
+import {
+  buildChatMediaBlobPath,
+  deleteBlobsByPaths,
+  ensureAzureDelegationKey,
+  isAzureBlobUploadEnabled,
+  resolveStorageBlobPath,
+  signBlobUrlIfReady,
+  uploadBufferToAzureBlob,
+} from '../services/azureBlob.service.js';
 import {
   buildSystemInstruction,
   extractAndSaveMemories,
   extractDocuments,
   findRelevantPastChatsContext,
   generateReply,
+  hydrateSessionImagesForVision,
   postProcessReply,
   refreshSessionSummary,
   selectRelevantDocumentContext,
+  selectRelevantSessionImages,
 } from '../services/llm.service.js';
 import { uploadChatAttachment } from '../services/avatar.service.js';
 import { detectLanguage, escapeHtml } from '../utils/helpers.js';
@@ -73,19 +86,20 @@ const genSessionId = () => `sess_${crypto.randomBytes(8).toString('hex')}`;
  */
 async function resolveSessionContext(req, sessionId, clientHistory) {
   const fallback = Array.isArray(clientHistory) ? clientHistory : [];
-  if (!sessionId) return { history: fallback, summary: '', sessionDocuments: [] };
+  if (!sessionId) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
 
   const session = await ChatSession.findOne({ sessionId }).select(
-    'userId guestId messages summary summarizedCount sessionDocuments'
+    'userId guestId messages summary summarizedCount sessionDocuments sessionImages'
   );
   if (!session || !(await authorize(req, session))) {
-    return { history: fallback, summary: '', sessionDocuments: [] };
+    return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
   }
 
   const sessionDocuments = Array.isArray(session.sessionDocuments) ? session.sessionDocuments : [];
+  const sessionImages = Array.isArray(session.sessionImages) ? session.sessionImages : [];
   const dbMsgs = Array.isArray(session.messages) ? session.messages : [];
   if (dbMsgs.length === 0) {
-    return { history: fallback, summary: session.summary || '', sessionDocuments };
+    return { history: fallback, summary: session.summary || '', sessionDocuments, sessionImages };
   }
 
   // Respect client branch history if user edited/regenerated an earlier message
@@ -93,7 +107,7 @@ async function resolveSessionContext(req, sessionId, clientHistory) {
     const lastClient = String(fallback[fallback.length - 1]?.content ?? fallback[fallback.length - 1]?.text ?? '').trim();
     const lastDb = String(dbMsgs[dbMsgs.length - 1]?.content ?? '').trim();
     if (lastClient && lastDb && lastClient !== lastDb) {
-      return { history: fallback, summary: '', sessionDocuments };
+      return { history: fallback, summary: '', sessionDocuments, sessionImages };
     }
   }
 
@@ -107,35 +121,117 @@ async function resolveSessionContext(req, sessionId, clientHistory) {
     history: recentDbHistory.length > 0 ? recentDbHistory : fallback,
     summary: session.summary || '',
     sessionDocuments,
+    sessionImages,
   };
 }
 
 const MAX_SESSION_DOCUMENTS = 5;
+const MAX_SESSION_IMAGES = 5;
+const toMediaArray = (v) => (Array.isArray(v) ? v : v ? [v] : []);
 
-async function persistSessionDocuments(req, sessionId, extractedDocs) {
-  if (!sessionId || !Array.isArray(extractedDocs)) return;
-  const storable = extractedDocs
+function resolveMediaOwnerId(req) {
+  const { userId, guestId } = identity(req);
+  if (userId) return `user_${userId}`;
+  return guestId || 'anon';
+}
+
+async function uploadIncomingMediaToAzure(req, sessionId, { images, documents }) {
+  if (!sessionId || !isAzureBlobUploadEnabled()) {
+    return { uploadedImages: [], uploadedDocsByName: new Map() };
+  }
+  const ownerId = resolveMediaOwnerId(req);
+  const imgList = toMediaArray(images).filter((i) => i?.base64Data);
+  const docList = toMediaArray(documents).filter((d) => d?.base64Data);
+
+  const imgTasks = imgList.map(async (img, idx) => {
+    const mimeType = String(img.mimeType || 'image/jpeg').trim() || 'image/jpeg';
+    const ext = mimeType.split('/')[1]?.split('+')[0] || 'jpg';
+    const name = String(img.name || `image_${idx + 1}.${ext}`).trim();
+    const rawB64 = String(img.base64Data).replace(/^data:[^;]+;base64,/, '');
+    const buffer = Buffer.from(rawB64, 'base64');
+    const blobPath = buildChatMediaBlobPath({ ownerId, sessionId, fileName: name, mimeType });
+    const res = await uploadBufferToAzureBlob({
+      buffer,
+      blobPath,
+      contentType: mimeType,
+      metadata: { sessionId, ownerId, kind: 'chat_image' },
+    });
+    if (!res) return null;
+    return { name, mimeType, storagePath: res.storagePath, sizeBytes: res.sizeBytes, uploadedAt: Date.now() };
+  });
+
+  const docTasks = docList.map(async (doc, idx) => {
+    const mimeType = String(doc.mimeType || 'application/octet-stream').trim() || 'application/octet-stream';
+    const name = String(doc.name || `document_${idx + 1}`).trim();
+    const rawB64 = String(doc.base64Data).replace(/^data:[^;]+;base64,/, '');
+    const buffer = Buffer.from(rawB64, 'base64');
+    const blobPath = buildChatMediaBlobPath({ ownerId, sessionId, fileName: name, mimeType });
+    const res = await uploadBufferToAzureBlob({
+      buffer,
+      blobPath,
+      contentType: mimeType,
+      metadata: { sessionId, ownerId, kind: 'chat_document' },
+    });
+    if (!res) return null;
+    return { name, storagePath: res.storagePath, sizeBytes: res.sizeBytes };
+  });
+
+  const [imgRes, docRes] = await Promise.all([Promise.allSettled(imgTasks), Promise.allSettled(docTasks)]);
+  const uploadedImages = imgRes
+    .filter((r) => r.status === 'fulfilled' && r.value)
+    .map((r) => r.value);
+  const uploadedDocsByName = new Map();
+  for (const r of docRes) {
+    if (r.status === 'fulfilled' && r.value) {
+      uploadedDocsByName.set(r.value.name, r.value);
+    }
+  }
+  return { uploadedImages, uploadedDocsByName };
+}
+
+async function persistSessionMedia(req, sessionId, { extractedDocs = [], uploadedDocsByName = new Map(), uploadedImages = [] } = {}) {
+  if (!sessionId) return;
+  const storableDocs = toMediaArray(extractedDocs)
     .filter((d) => d?.extractedText)
-    .map((d) => ({
-      name: d.name || 'document',
-      mimeType: d.mimeType || '',
-      extractedText: d.extractedText,
-      charCount: d.extractedText.length,
-      uploadedAt: Date.now(),
-    }));
-  if (storable.length === 0) return;
+    .map((d) => {
+      const azureMeta = uploadedDocsByName.get(d.name) || {};
+      return {
+        name: d.name || 'document',
+        mimeType: d.mimeType || '',
+        extractedText: d.extractedText,
+        charCount: d.extractedText.length,
+        storagePath: azureMeta.storagePath || '',
+        sizeBytes: azureMeta.sizeBytes || 0,
+        uploadedAt: Date.now(),
+      };
+    });
+
+  const storableImgs = toMediaArray(uploadedImages).filter((i) => i?.storagePath);
+  if (storableDocs.length === 0 && storableImgs.length === 0) return;
 
   const { userId, guestId } = identity(req);
   if (!userId && !guestId) return;
 
-  const existing = await ChatSession.findOne({ sessionId }).select('userId guestId sessionDocuments');
+  const existing = await ChatSession.findOne({ sessionId }).select(
+    'userId guestId sessionDocuments sessionImages'
+  );
   if (existing && !(await authorize(req, existing))) return;
 
-  const prev = Array.isArray(existing?.sessionDocuments) ? existing.sessionDocuments : [];
-  const newNames = new Set(storable.map((d) => d.name));
-  const merged = [...prev.filter((d) => !newNames.has(d.name)), ...storable].slice(-MAX_SESSION_DOCUMENTS);
-
-  const $set = { sessionDocuments: merged, lastModified: Date.now() };
+  const $set = { lastModified: Date.now() };
+  if (storableDocs.length > 0) {
+    const prevDocs = Array.isArray(existing?.sessionDocuments) ? existing.sessionDocuments : [];
+    const newNames = new Set(storableDocs.map((d) => d.name));
+    $set.sessionDocuments = [...prevDocs.filter((d) => !newNames.has(d.name)), ...storableDocs].slice(
+      -MAX_SESSION_DOCUMENTS
+    );
+  }
+  if (storableImgs.length > 0) {
+    const prevImgs = Array.isArray(existing?.sessionImages) ? existing.sessionImages : [];
+    const newImgPaths = new Set(storableImgs.map((i) => i.storagePath));
+    $set.sessionImages = [...prevImgs.filter((i) => !newImgPaths.has(i.storagePath)), ...storableImgs].slice(
+      -MAX_SESSION_IMAGES
+    );
+  }
   if (userId) $set.userId = userId;
   else $set.guestId = guestId;
 
@@ -147,6 +243,44 @@ async function persistSessionDocuments(req, sessionId, extractedDocs) {
   if (userId && session?._id) {
     await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: session._id } });
   }
+}
+
+async function signSessionMediaUrls(sessionDoc) {
+  if (!sessionDoc) return sessionDoc;
+  const obj = typeof sessionDoc.toObject === 'function' ? sessionDoc.toObject() : { ...sessionDoc };
+  await ensureAzureDelegationKey();
+
+  if (Array.isArray(obj.messages)) {
+    obj.messages = obj.messages.map((m) => {
+      if (!Array.isArray(m?.attachments) || m.attachments.length === 0) return m;
+      return {
+        ...m,
+        attachments: m.attachments.map((a) => {
+          const blobPath = resolveStorageBlobPath(a?.storagePath, a?.url);
+          const signed = signBlobUrlIfReady(blobPath);
+          return signed ? { ...a, url: signed, storagePath: a.storagePath || blobPath } : a;
+        }),
+      };
+    });
+  }
+
+  if (Array.isArray(obj.sessionImages) && obj.sessionImages.length > 0) {
+    obj.sessionImages = obj.sessionImages.map((img) => {
+      const blobPath = resolveStorageBlobPath(img?.storagePath, '');
+      const signed = signBlobUrlIfReady(blobPath);
+      return signed ? { ...img, url: signed } : img;
+    });
+  }
+
+  if (Array.isArray(obj.sessionDocuments) && obj.sessionDocuments.length > 0) {
+    obj.sessionDocuments = obj.sessionDocuments.map((doc) => {
+      const blobPath = resolveStorageBlobPath(doc?.storagePath, '');
+      const signed = signBlobUrlIfReady(blobPath);
+      return signed ? { ...doc, url: signed } : doc;
+    });
+  }
+
+  return obj;
 }
 
 /* ============================ POST /api/chat ============================ */
@@ -174,44 +308,106 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     }
 
     const detectedLanguage = detectLanguage(content);
+    const clientHistory = Array.isArray(b.history) ? b.history : [];
+    let [sessionCtx, extractedDocs, mediaUploadResult, pastChatsContext, realtimeResult] = await Promise.all([
+      resolveSessionContext(req, b.sessionId, clientHistory),
+      extractDocuments(documents),
+      hasFiles && b.sessionId
+        ? uploadIncomingMediaToAzure(req, b.sessionId, { images, documents })
+        : Promise.resolve({ uploadedImages: [], uploadedDocsByName: new Map() }),
+      req.user && quota.eff?.pastChatsEnabled
+        ? findRelevantPastChatsContext(req.user, b.sessionId, content)
+        : Promise.resolve(''),
+      fetchRealtimeContext({
+        message: content,
+        history: clientHistory,
+        user: req.user,
+        planId: quota.planId,
+        ip: getClientIp(req),
+        forVoice: false,
+        timeoutMs: 4000,
+      }),
+    ]);
+
     const {
       history: resolvedHistory,
       summary: sessionSummary,
       sessionDocuments,
-    } = await resolveSessionContext(req, b.sessionId, b.history);
+      sessionImages,
+    } = sessionCtx;
 
-    const extractedDocs = await extractDocuments(documents);
-    if (extractedDocs.length > 0 && b.sessionId) {
-      await persistSessionDocuments(req, b.sessionId, extractedDocs).catch((docErr) => {
-        console.warn('[chat.docs] failed to persist session documents:', docErr?.message || docErr);
+    if (
+      !realtimeResult.used &&
+      resolvedHistory.length > 0 &&
+      clientHistory.length === 0 &&
+      isLikelyRealtimeFollowUp(content)
+    ) {
+      realtimeResult = await fetchRealtimeContext({
+        message: content,
+        history: resolvedHistory,
+        user: req.user,
+        planId: quota.planId,
+        ip: getClientIp(req),
+        forVoice: false,
+        timeoutMs: 3500,
       });
     }
+
+    const { uploadedImages = [], uploadedDocsByName = new Map() } = mediaUploadResult || {};
+
+    // Persist uploaded docs & images to MongoDB concurrently with OpenAI inference
+    const persistMediaPromise =
+      b.sessionId && (extractedDocs.length > 0 || uploadedImages.length > 0)
+        ? persistSessionMedia(req, b.sessionId, {
+            extractedDocs,
+            uploadedDocsByName,
+            uploadedImages,
+          }).catch((mediaErr) => {
+            console.warn('[chat.media] failed to persist session media:', mediaErr?.message || mediaErr);
+          })
+        : Promise.resolve();
 
     // Avoid duplicating a newly uploaded doc in both systemInstruction and userText
     const freshNames = new Set(extractedDocs.map((d) => d.name));
     const priorDocs = sessionDocuments.filter((d) => !freshNames.has(d.name));
     const documentContext = selectRelevantDocumentContext(priorDocs, content);
-    const pastChatsContext =
-      req.user && quota.eff?.pastChatsEnabled
-        ? await findRelevantPastChatsContext(req.user, b.sessionId, content)
-        : '';
 
-    const reply = await generateReply({
-      content,
-      history: resolvedHistory,
-      images,
-      extractedDocs,
-      systemInstruction: await buildSystemInstruction({
-        systemInstruction: b.systemInstruction,
-        language: b.language,
-        detectedLanguage,
-        hasFiles: hasFiles || Boolean(documentContext),
-        user: req.user,
-        sessionSummary,
-        documentContext,
-        pastChatsContext,
+    const freshImages = toMediaArray(images).filter(
+      (i) => i?.base64Data && String(i.mimeType || '').startsWith('image/')
+    );
+    let hydratedSessionImages = [];
+    if (freshImages.length === 0 && sessionImages.length > 0) {
+      const selectedSessionImgs = selectRelevantSessionImages(sessionImages, content, {
+        recentHistoryLength: resolvedHistory.length,
+      });
+      if (selectedSessionImgs.length > 0) {
+        hydratedSessionImages = await hydrateSessionImagesForVision(selectedSessionImgs);
+      }
+    }
+
+    const effectiveImages = freshImages.length > 0 ? freshImages : hydratedSessionImages;
+
+    const [reply] = await Promise.all([
+      generateReply({
+        content,
+        history: resolvedHistory,
+        images: effectiveImages,
+        extractedDocs,
+        systemInstruction: await buildSystemInstruction({
+          systemInstruction: b.systemInstruction,
+          language: b.language,
+          detectedLanguage,
+          hasFiles: hasFiles || Boolean(documentContext) || hydratedSessionImages.length > 0,
+          user: req.user,
+          sessionSummary,
+          documentContext,
+          sessionImagesMeta: hydratedSessionImages,
+          pastChatsContext,
+          realtimeContext: realtimeResult.contextBlock,
+        }),
       }),
-    });
+      persistMediaPromise,
+    ]);
 
     await recordChatAndMediaUsage(req, { fileCount }).catch((usageErr) => {
       console.warn('[chat.usage] failed to record usage:', usageErr?.message || usageErr);
@@ -221,10 +417,33 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
       void extractAndSaveMemories(req.user.id, content);
     }
 
+    const uploadedStoragePaths = [
+      ...uploadedImages.map((i) => i.storagePath).filter(Boolean),
+      ...[...uploadedDocsByName.values()].map((d) => d.storagePath).filter(Boolean),
+    ];
+
     res.json({
       reply: postProcessReply(reply),
-      detectedMode: hasFiles ? 'FILE_ANALYSIS' : 'NORMAL_CHAT',
+      detectedMode: hasFiles || hydratedSessionImages.length > 0 ? 'FILE_ANALYSIS' : 'NORMAL_CHAT',
       language: detectedLanguage,
+      ...(realtimeResult.used
+        ? {
+            realtime: {
+              used: true,
+              category: realtimeResult.category,
+              sources: realtimeResult.sources,
+              fetchedAt: realtimeResult.fetchedAt,
+            },
+          }
+        : {}),
+      ...(uploadedStoragePaths.length
+        ? {
+            uploadedMedia: {
+              count: uploadedStoragePaths.length,
+              storagePaths: uploadedStoragePaths,
+            },
+          }
+        : {}),
     });
   } catch (e) {
     if (e.statusCode) {
@@ -308,7 +527,13 @@ router.get('/shared/:shareId', optionalVerifyToken, async (req, res, next) => {
           message: 'Please create an AISA™ account or sign in to view and continue this shared chat.',
         });
       }
-      return res.json({ sessionId: session.sessionId, shareId, title: session.title, messages: session.messages });
+      const signedSession = await signSessionMediaUrls(session);
+      return res.json({
+        sessionId: signedSession.sessionId,
+        shareId,
+        title: signedSession.title,
+        messages: signedSession.messages,
+      });
     }
 
     const id = encodeURIComponent(shareId);
@@ -436,7 +661,7 @@ router.get('/:sessionId', optionalVerifyToken, async (req, res, next) => {
     const { userId, guestId } = identity(req);
     if (!userId && !guestId) return err(res, 401, 'Unauthorized');
     if (!(await authorize(req, session))) return err(res, 403, 'Access denied');
-    res.json(session);
+    res.json(await signSessionMediaUrls(session));
   } catch (e) {
     next(e);
   }
@@ -455,9 +680,15 @@ router.post('/:sessionId/message', optionalVerifyToken, async (req, res, next) =
     if (existing && !(await authorize(req, existing))) return err(res, 403, 'Access denied');
 
     if (Array.isArray(message.attachments)) {
+      const ownerId = resolveMediaOwnerId(req);
       for (const a of message.attachments) {
         if (typeof a?.url === 'string' && a.url.startsWith('data:')) {
-          a.url = await uploadChatAttachment(a.url, sessionId);
+          const uploaded = await uploadChatAttachment(a.url, sessionId, {
+            ownerId,
+            fileName: a.name || '',
+          });
+          a.url = uploaded.url;
+          if (uploaded.storagePath) a.storagePath = uploaded.storagePath;
         }
       }
     }
@@ -594,8 +825,27 @@ router.delete('/:sessionId', optionalVerifyToken, async (req, res, next) => {
     if (session.isLocked) {
       return err(res, 403, 'This chat is locked. Unlock it with your 4-digit PIN before deleting.');
     }
+
+    const blobPaths = [];
+    for (const img of session.sessionImages || []) {
+      if (img?.storagePath) blobPaths.push(img.storagePath);
+    }
+    for (const doc of session.sessionDocuments || []) {
+      if (doc?.storagePath) blobPaths.push(doc.storagePath);
+    }
+    for (const msg of session.messages || []) {
+      for (const att of msg?.attachments || []) {
+        if (att?.storagePath || att?.url) blobPaths.push(att.storagePath || att.url);
+      }
+    }
+
     await ChatSession.deleteOne({ _id: session._id });
     if (req.user) await User.findByIdAndUpdate(req.user.id, { $pull: { chatSessions: session._id } });
+    if (blobPaths.length > 0) {
+      void deleteBlobsByPaths(blobPaths).catch((errDel) => {
+        console.warn('[chat.delete] blob cleanup warning:', errDel?.message || errDel);
+      });
+    }
     res.json({ message: 'History cleared' });
   } catch (e) {
     next(e);

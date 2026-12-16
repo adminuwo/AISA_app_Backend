@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { DefaultAzureCredential } from '@azure/identity';
 import {
   BlobSASPermissions,
@@ -134,4 +135,135 @@ export function signBlobUrlIfReady(blobPath) {
     .join('/');
 
   return `https://${env.AZURE_STORAGE_ACCOUNT_NAME}.blob.core.windows.net/${env.AZURE_STORAGE_CONTAINER_NAME}/${encodedBlobPath}?${sas}`;
+}
+
+const MIME_TO_EXT = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/json': '.json',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+};
+
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+
+export function isAzureBlobUploadEnabled() {
+  return Boolean(
+    env.AZURE_STORAGE_ACCOUNT_NAME &&
+      env.AZURE_STORAGE_CONTAINER_NAME &&
+      env.AZURE_BLOB_ENABLED
+  );
+}
+
+export function buildChatMediaBlobPath({ ownerId = 'anon', sessionId = 'session', fileName = '', mimeType = '' } = {}) {
+  const safeOwner = (String(ownerId || 'anon').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)) || 'anon';
+  const safeSession = (String(sessionId || 'session').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)) || 'session';
+  const baseOnly = String(fileName || '').split(/[\\/]/).pop() || '';
+  let safeName = baseOnly.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 64);
+
+  const mimeLower = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  const inferredExt = MIME_TO_EXT[mimeLower] || '';
+  if (!safeName) {
+    safeName = `file${inferredExt || '.bin'}`;
+  } else if (!/\.[a-zA-Z0-9]{2,6}$/.test(safeName) && inferredExt) {
+    safeName = `${safeName}${inferredExt}`;
+  }
+
+  return `chat-media/${safeOwner}/${safeSession}/${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`;
+}
+
+export async function uploadBufferToAzureBlob({
+  buffer,
+  blobPath,
+  contentType = 'application/octet-stream',
+  metadata = {},
+} = {}) {
+  if (!isAzureBlobUploadEnabled() || !Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+    return null;
+  }
+  const cleanPath = String(blobPath || '').trim().replace(/^\/+/, '');
+  if (!cleanPath) return null;
+
+  try {
+    const safeMeta = {};
+    for (const [k, v] of Object.entries(metadata || {})) {
+      const mk = String(k || '').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 40);
+      const mv = String(v ?? '').replace(/[^\x20-\x7e]/g, '_').slice(0, 200);
+      if (mk && mv) safeMeta[mk] = mv;
+    }
+
+    const containerClient = getBlobServiceClient().getContainerClient(env.AZURE_STORAGE_CONTAINER_NAME);
+    const blockBlobClient = containerClient.getBlockBlobClient(cleanPath);
+    await blockBlobClient.uploadData(buffer, {
+      blobHTTPHeaders: {
+        blobContentType: String(contentType || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream',
+        blobCacheControl: 'private, max-age=3600',
+      },
+      metadata: safeMeta,
+    });
+
+    return {
+      blobPath: cleanPath,
+      storagePath: `${env.AZURE_STORAGE_CONTAINER_NAME}/${cleanPath}`,
+      url: blockBlobClient.url,
+      sizeBytes: buffer.length,
+    };
+  } catch (err) {
+    console.warn('[azureBlob] Upload failed:', err?.message || err);
+    return null;
+  }
+}
+
+export async function getSignedBlobUrl(storagePathOrBlobPath) {
+  const blobPath = resolveStorageBlobPath(storagePathOrBlobPath, storagePathOrBlobPath);
+  if (!blobPath) return null;
+  await ensureAzureDelegationKey();
+  return signBlobUrlIfReady(blobPath);
+}
+
+export async function downloadBlobAsBuffer(storagePathOrBlobPath, { maxBytes = 12 * 1024 * 1024 } = {}) {
+  if (!isAzureBlobUploadEnabled()) return null;
+  const blobPath = resolveStorageBlobPath(storagePathOrBlobPath, storagePathOrBlobPath);
+  if (!blobPath) return null;
+
+  try {
+    const containerClient = getBlobServiceClient().getContainerClient(env.AZURE_STORAGE_CONTAINER_NAME);
+    const blockBlobClient = containerClient.getBlockBlobClient(blobPath);
+    const props = await blockBlobClient.getProperties();
+    if (Number(props?.contentLength || 0) > maxBytes) {
+      console.warn(`[azureBlob] Skipping download > maxBytes (${props.contentLength}): ${blobPath}`);
+      return null;
+    }
+    return await blockBlobClient.downloadToBuffer();
+  } catch (err) {
+    if (err?.statusCode !== 404) {
+      console.warn(`[azureBlob] Download failed (${blobPath}):`, err?.message || err);
+    }
+    return null;
+  }
+}
+
+export async function deleteBlobsByPaths(storagePaths = []) {
+  if (!isAzureBlobUploadEnabled() || !Array.isArray(storagePaths) || storagePaths.length === 0) return 0;
+
+  const uniquePaths = new Set();
+  for (const raw of storagePaths) {
+    const blobPath = resolveStorageBlobPath(raw, raw);
+    // Strict safety guard: only allow deleting chat-media blobs (never agent avatars)
+    if (blobPath && blobPath.startsWith('chat-media/')) {
+      uniquePaths.add(blobPath);
+    }
+  }
+  if (uniquePaths.size === 0) return 0;
+
+  const containerClient = getBlobServiceClient().getContainerClient(env.AZURE_STORAGE_CONTAINER_NAME);
+  const results = await Promise.allSettled(
+    [...uniquePaths].map((blobPath) => containerClient.getBlockBlobClient(blobPath).deleteIfExists())
+  );
+  return results.filter((r) => r.status === 'fulfilled' && r.value?.succeeded).length;
 }

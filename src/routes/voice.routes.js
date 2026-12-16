@@ -8,16 +8,20 @@ import {
   checkChatAndMediaQuota,
   checkVoiceQuota,
   estimateTtsSeconds,
+  getClientIp,
   recordVoiceUsage,
 } from '../services/usage.service.js';
+import { fetchRealtimeContext, isLikelyRealtimeFollowUp } from '../services/realtime.service.js';
 import {
   buildSystemInstruction,
   extractAndSaveMemories,
   findRelevantPastChatsContext,
   generateReply,
+  hydrateSessionImagesForVision,
   postProcessReply,
   refreshSessionSummary,
   selectRelevantDocumentContext,
+  selectRelevantSessionImages,
   transcribeWithOpenAI,
 } from '../services/llm.service.js';
 import {
@@ -43,23 +47,24 @@ function getVoiceIdentity(req) {
 
 async function resolveVoiceSessionContext(req, sessionId, clientHistory) {
   const fallback = Array.isArray(clientHistory) ? clientHistory : [];
-  if (!sessionId) return { history: fallback, summary: '', sessionDocuments: [] };
+  if (!sessionId) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
 
   const session = await ChatSession.findOne({ sessionId }).select(
-    'userId guestId messages summary summarizedCount sessionDocuments'
+    'userId guestId messages summary summarizedCount sessionDocuments sessionImages'
   );
-  if (!session) return { history: fallback, summary: '', sessionDocuments: [] };
+  if (!session) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
 
   const { userId, guestId } = getVoiceIdentity(req);
   const allowed = userId
     ? (!session.userId || String(session.userId) === userId)
     : (guestId && !session.userId && session.guestId === guestId);
-  if (!allowed) return { history: fallback, summary: '', sessionDocuments: [] };
+  if (!allowed) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
 
   const sessionDocuments = Array.isArray(session.sessionDocuments) ? session.sessionDocuments : [];
+  const sessionImages = Array.isArray(session.sessionImages) ? session.sessionImages : [];
   const dbMsgs = Array.isArray(session.messages) ? session.messages : [];
   if (dbMsgs.length === 0) {
-    return { history: fallback, summary: session.summary || '', sessionDocuments };
+    return { history: fallback, summary: session.summary || '', sessionDocuments, sessionImages };
   }
 
   const startIdx = Math.max(0, Math.min(Number(session.summarizedCount) || 0, dbMsgs.length));
@@ -72,6 +77,7 @@ async function resolveVoiceSessionContext(req, sessionId, clientHistory) {
     history: recentDbHistory.length > 0 ? recentDbHistory : fallback,
     summary: session.summary || '',
     sessionDocuments,
+    sessionImages,
   };
 }
 
@@ -274,37 +280,78 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
     const detectedLanguage = detectLanguage(transcript);
     const includeAgents = /\b(agent|agents|marketplace|tool|tools|ai mall|aimall)\b/i.test(transcript);
 
-    // Run session context + past-chat recall in parallel to minimize latency
-    const [sessionCtx, pastChatsContext] = await Promise.all([
-      resolveVoiceSessionContext(req, sessionId, b.history),
+    // Run session context + past-chat recall + real-time lookup in parallel to minimize latency
+    const clientHistory = Array.isArray(b.history) ? b.history : [];
+    let [sessionCtx, pastChatsContext, realtimeResult] = await Promise.all([
+      resolveVoiceSessionContext(req, sessionId, clientHistory),
       req.user && chatQuota.eff?.pastChatsEnabled
         ? findRelevantPastChatsContext(req.user, sessionId, transcript)
         : Promise.resolve(''),
+      fetchRealtimeContext({
+        message: transcript,
+        history: clientHistory,
+        user: req.user,
+        planId: chatQuota.planId,
+        ip: getClientIp(req),
+        forVoice: true,
+        timeoutMs: 2500,
+      }),
     ]);
     const {
       history: resolvedHistory,
       summary: sessionSummary,
       sessionDocuments,
+      sessionImages,
     } = sessionCtx;
 
+    if (
+      !realtimeResult.used &&
+      resolvedHistory.length > 0 &&
+      clientHistory.length === 0 &&
+      isLikelyRealtimeFollowUp(transcript)
+    ) {
+      realtimeResult = await fetchRealtimeContext({
+        message: transcript,
+        history: resolvedHistory,
+        user: req.user,
+        planId: chatQuota.planId,
+        ip: getClientIp(req),
+        forVoice: true,
+        timeoutMs: 2500,
+      });
+    }
+
     const documentContext = selectRelevantDocumentContext(sessionDocuments, transcript);
+    let hydratedSessionImages = [];
+    if (sessionImages.length > 0) {
+      const selectedImgs = selectRelevantSessionImages(sessionImages, transcript, {
+        recentHistoryLength: resolvedHistory.length,
+        maxImages: 1,
+      });
+      if (selectedImgs.length > 0) {
+        hydratedSessionImages = await hydrateSessionImagesForVision(selectedImgs);
+      }
+    }
 
     const systemInstruction = await buildSystemInstruction({
       systemInstruction: VOICE_CONVERSATION_PROMPT,
       language: b.language,
       detectedLanguage,
-      hasFiles: Boolean(documentContext),
+      hasFiles: Boolean(documentContext) || hydratedSessionImages.length > 0,
       isVoiceMode: true,
       includeAgents,
       user: req.user,
       sessionSummary,
       documentContext,
+      sessionImagesMeta: hydratedSessionImages,
       pastChatsContext,
+      realtimeContext: realtimeResult.contextBlock,
     });
 
     const rawReply = await generateReply({
       content: transcript,
       history: resolvedHistory,
+      images: hydratedSessionImages,
       systemInstruction,
       maxTokens: 200,
     });

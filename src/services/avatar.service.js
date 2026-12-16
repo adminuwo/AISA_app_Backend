@@ -1,6 +1,12 @@
 import sharp from 'sharp';
 import { v2 as cloudinary } from 'cloudinary';
 import { env } from '../config/env.js';
+import {
+  buildChatMediaBlobPath,
+  getSignedBlobUrl,
+  isAzureBlobUploadEnabled,
+  uploadBufferToAzureBlob,
+} from './azureBlob.service.js';
 
 const cloudinaryConfigured = () =>
   Boolean(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
@@ -42,11 +48,40 @@ export async function storeUserAvatar(imageBase64, userId) {
   return `data:image/webp;base64,${webp.toString('base64')}`;
 }
 
-/** Uploads a base64 data URI attachment (chat) to Cloudinary; returns the original on failure. */
-export async function uploadChatAttachment(dataUri, sessionId) {
-  if (!cloudinaryConfigured()) return dataUri;
-  const m = /^data:(.+);base64,(.+)$/s.exec(dataUri);
-  if (!m) return dataUri;
+/**
+ * Uploads a base64 data URI chat attachment to Azure Blob Storage first (with private User Delegation SAS),
+ * falling back to Cloudinary or returning the original value when unavailable.
+ */
+export async function uploadChatAttachment(dataUri, sessionId, { ownerId = 'anon', fileName = '' } = {}) {
+  const m = /^data:([^;]+);base64,(.+)$/s.exec(String(dataUri || ''));
+  if (!m) return { url: dataUri, storagePath: '' };
+
+  const mimeType = m[1];
+  const base64Body = m[2];
+
+  if (isAzureBlobUploadEnabled()) {
+    try {
+      const buffer = Buffer.from(base64Body, 'base64');
+      const blobPath = buildChatMediaBlobPath({ ownerId, sessionId, fileName, mimeType });
+      const uploaded = await uploadBufferToAzureBlob({
+        buffer,
+        blobPath,
+        contentType: mimeType,
+        metadata: { sessionId, ownerId, source: 'chat_attachment' },
+      });
+      if (uploaded) {
+        const signedUrl = await getSignedBlobUrl(uploaded.storagePath);
+        return {
+          url: signedUrl || uploaded.url,
+          storagePath: uploaded.storagePath,
+        };
+      }
+    } catch (err) {
+      console.warn('[attachment] Azure Blob upload failed, falling back:', err?.message || err);
+    }
+  }
+
+  if (!cloudinaryConfigured()) return { url: dataUri, storagePath: '' };
   try {
     cloudinary.config({
       cloud_name: env.CLOUDINARY_CLOUD_NAME,
@@ -59,10 +94,10 @@ export async function uploadChatAttachment(dataUri, sessionId) {
       folder: 'chat_attachments',
       public_id: `chat_${sessionId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     });
-    return res.secure_url;
+    return { url: res.secure_url, storagePath: '' };
   } catch (err) {
-    console.warn('[attachment] upload failed:', err.message);
-    return dataUri;
+    console.warn('[attachment] Cloudinary upload failed:', err.message);
+    return { url: dataUri, storagePath: '' };
   }
 }
 

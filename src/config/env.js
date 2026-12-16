@@ -19,8 +19,18 @@ export const env = {
   GOOGLE_CLIENT_ID:
     clean(process.env.GOOGLE_CLIENT_ID) ||
     '743928421487-11ekdipsot3ai7elrfq6j90t2qiiu37f.apps.googleusercontent.com',
-  GOOGLE_ANDROID_CLIENT_ID: clean(process.env.GOOGLE_ANDROID_CLIENT_ID) || '',
-  GOOGLE_IOS_CLIENT_ID: clean(process.env.GOOGLE_IOS_CLIENT_ID) || '',
+  GOOGLE_MOBILE_WEB_CLIENT_ID:
+    clean(process.env.GOOGLE_MOBILE_WEB_CLIENT_ID) ||
+    '743928421487-4k3rngu52s9ts2mpr032ladvu72v6ll7.apps.googleusercontent.com',
+  GOOGLE_ANDROID_CLIENT_ID:
+    clean(process.env.GOOGLE_ANDROID_CLIENT_ID) ||
+    '743928421487-d89abeillet67mq7eop2si1kdubse56k.apps.googleusercontent.com',
+  GOOGLE_ANDROID_DEV_CLIENT_ID:
+    clean(process.env.GOOGLE_ANDROID_DEV_CLIENT_ID) ||
+    '743928421487-drob9n4untcogtn5v1ukp6lk3k5rid29.apps.googleusercontent.com',
+  GOOGLE_IOS_CLIENT_ID:
+    clean(process.env.GOOGLE_IOS_CLIENT_ID) ||
+    '743928421487-4utskc77u0k0sv6bjphfnp163ngboubh.apps.googleusercontent.com',
   OPENAI_API_KEY: clean(process.env.OPENAI_API_KEY) || '',
   OPENAI_MODEL: clean(process.env.OPENAI_MODEL) || 'gpt-4o-mini',
   OPENAI_TRANSCRIBE_MODEL: clean(process.env.OPENAI_TRANSCRIBE_MODEL) || 'gpt-4o-transcribe',
@@ -51,6 +61,11 @@ export const env = {
   RAZORPAY_WEBHOOK_SECRET: clean(process.env.RAZORPAY_WEBHOOK_SECRET) || '',
   APPLE_SHARED_SECRET: clean(process.env.APPLE_SHARED_SECRET) || '',
   APPLE_BUNDLE_ID: clean(process.env.APPLE_BUNDLE_ID) || 'com.uwo.aisa',
+  TAVILY_API_KEY: clean(process.env.TAVILY_API_KEY) || '',
+  SEARXNG_URL: (clean(process.env.SEARXNG_URL) || '').replace(/\/+$/, ''),
+  WEATHERAPI_KEY: clean(process.env.WEATHERAPI_KEY) || '',
+  OPEN_METEO_API_KEY: clean(process.env.OPEN_METEO_API_KEY) || '',
+  COINGECKO_API_KEY: clean(process.env.COINGECKO_API_KEY) || '',
 };
 
 export const isProd = env.NODE_ENV === 'production';

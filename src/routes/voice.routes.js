@@ -56,7 +56,7 @@ async function resolveVoiceSessionContext(req, sessionId, clientHistory) {
 
   const { userId, guestId } = getVoiceIdentity(req);
   const allowed = userId
-    ? (!session.userId || String(session.userId) === userId)
+    ? (session.userId ? String(session.userId) === userId : Boolean(!session.guestId || session.guestId === guestId))
     : (guestId && !session.userId && session.guestId === guestId);
   if (!allowed) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
 
@@ -157,7 +157,7 @@ router.get('/voices', optionalVerifyToken, (_req, res) => {
 });
 
 /* POST /api/voice/synthesize  { text, languageCode?, voiceId?, gender?, rate?, pitch?, preview?, format? } -> audio/mpeg (or JSON) */
-router.post('/synthesize', optionalVerifyToken, async (req, res, next) => {
+router.post('/synthesize', verifyToken, async (req, res, next) => {
   try {
     const b = req.body || {};
     const text = String(b.text || '').trim();
@@ -228,12 +228,33 @@ router.post('/synthesize', optionalVerifyToken, async (req, res, next) => {
  * accepts { text? OR audioBase64?, sessionId?, history?, language?, languageCode?, voiceId?, rate?, pitch? }
  * -> runs Phases 1-5 context + voice-concise GPT reply + Azure Neural TTS MP3 + persists session & memories.
  */
-router.post('/converse', optionalVerifyToken, async (req, res, next) => {
+router.post('/converse', verifyToken, async (req, res, next) => {
   try {
     const b = req.body || {};
     let transcript = String(b.text || '').trim();
+    const hasAudio = !transcript && Boolean(b.audioBase64);
 
-    if (!transcript && b.audioBase64) {
+    if (!transcript && !hasAudio) {
+      return res.json({ empty: true, transcript: '', reply: '' });
+    }
+
+    // Enforce both daily chat FUP + monthly Voice Pool quotas BEFORE any paid Whisper/LLM/TTS calls
+    const chatQuota = await checkChatAndMediaQuota(req, { imageCount: 0, docCount: 0 });
+    if (!chatQuota.ok) {
+      return res.status(chatQuota.status).json({ code: chatQuota.code, error: chatQuota.code, message: chatQuota.message });
+    }
+    const requestedVoiceId = String(
+      b.voiceId || req.user?.personalizations?.voiceId || DEFAULT_VOICE_ID
+    ).trim();
+    const voiceQuota = await checkVoiceQuota(req, {
+      estimatedSeconds: 10,
+      voiceId: requestedVoiceId,
+    });
+    if (!voiceQuota.ok) {
+      return res.status(voiceQuota.status).json({ code: voiceQuota.code, error: voiceQuota.code, message: voiceQuota.message });
+    }
+
+    if (hasAudio) {
       if (!env.OPENAI_API_KEY) {
         return res.status(503).json({
           error: 'Voice transcription is not configured (OPENAI_API_KEY missing).',
@@ -242,6 +263,12 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
       }
       const b64 = String(b.audioBase64 || '').replace(/^data:[^;]+;base64,/, '');
       const audio = Buffer.from(b64, 'base64');
+      if (audio.length > 3 * 1024 * 1024) {
+        return res.status(413).json({
+          error: 'Audio clip is too long (max 3 MB).',
+          message: 'Audio clip is too long (max 3 MB).',
+        });
+      }
       if (!audio.length || isSilentWav(audio)) {
         return res.json({ empty: true, transcript: '', reply: '' });
       }
@@ -257,22 +284,6 @@ router.post('/converse', optionalVerifyToken, async (req, res, next) => {
 
     if (!transcript) {
       return res.json({ empty: true, transcript: '', reply: '' });
-    }
-
-    // Enforce both daily chat FUP + monthly Voice Pool quotas
-    const chatQuota = await checkChatAndMediaQuota(req, { imageCount: 0, docCount: 0 });
-    if (!chatQuota.ok) {
-      return res.status(chatQuota.status).json({ code: chatQuota.code, error: chatQuota.code, message: chatQuota.message });
-    }
-    const requestedVoiceId = String(
-      b.voiceId || req.user?.personalizations?.voiceId || DEFAULT_VOICE_ID
-    ).trim();
-    const voiceQuota = await checkVoiceQuota(req, {
-      estimatedSeconds: 10,
-      voiceId: requestedVoiceId,
-    });
-    if (!voiceQuota.ok) {
-      return res.status(voiceQuota.status).json({ code: voiceQuota.code, error: voiceQuota.code, message: voiceQuota.message });
     }
 
     const sessionId =

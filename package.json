@@ -26,10 +26,10 @@
     "google-auth-library": "^10.5.0",
     "jsonwebtoken": "^9.0.2",
     "mammoth": "^1.11.0",
-    "mongoose": "^8.9.0",
-    "nodemailer": "^7.0.12",
+    "mongoose": "^9.13.6",
+    "nodemailer": "^10.6.7",
     "pdf-parse": "1.1.1",
     "resend": "^6.6.0",
-    "sharp": "^0.34.5"
+    "sharp": "^0.35.6"
   }
 }

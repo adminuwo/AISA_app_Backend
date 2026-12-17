@@ -17,6 +17,7 @@ import {
 } from '../config/plans.js';
 import User from '../models/User.js';
 import Payment from '../models/Payment.js';
+import PaymentWebhookEvent from '../models/PaymentWebhookEvent.js';
 import { verifyToken, optionalVerifyToken } from '../middleware/auth.js';
 import { getEffectiveUsage, getIstMonthKey } from '../services/usage.service.js';
 import { sendPaymentReceiptEmail } from '../services/email.service.js';
@@ -112,12 +113,26 @@ function getPublicLogoUrl(apiBase) {
   return `${apiBase}/api/billing/logo`;
 }
 function getPublicApiBaseUrl(req) {
+  // Always prefer configured PUBLIC_BASE_URL to prevent Host / X-Forwarded-Host header injection
+  if (env.PUBLIC_BASE_URL) return env.PUBLIC_BASE_URL;
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
     .split(',')[0]
     .trim();
-  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  const host = String(req.get('host') || '').split(',')[0].trim();
   if (host) return `${proto}://${host}`;
-  return env.BACKEND_URL || `http://localhost:${env.PORT}`;
+  return `http://localhost:${env.PORT}`;
+}
+
+async function fetchRazorpayPayment(paymentId) {
+  const authHeader = Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64');
+  const { data } = await axios.get(
+    `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
+    {
+      headers: { Authorization: `Basic ${authHeader}` },
+      timeout: 12000,
+    }
+  );
+  return data;
 }
 
 /**
@@ -126,8 +141,9 @@ function getPublicApiBaseUrl(req) {
  */
 export async function fulfillPaidOrder({ orderId, paymentId, signature = '' }) {
   const now = new Date();
+  // SECURITY: Only transition 'created' or 'failed' -> 'paid'. NEVER re-activate a 'refunded' order!
   const payment = await Payment.findOneAndUpdate(
-    { razorpayOrderId: orderId, status: { $ne: 'paid' } },
+    { razorpayOrderId: orderId, status: { $in: ['created', 'failed'] } },
     {
       $set: {
         status: 'paid',
@@ -142,6 +158,7 @@ export async function fulfillPaidOrder({ orderId, paymentId, signature = '' }) {
   if (!payment) {
     const existing = await Payment.findOne({ razorpayOrderId: orderId });
     if (!existing) return { notFound: true };
+    if (existing.status === 'refunded') return { refunded: true, payment: existing };
     const user = await User.findById(existing.userId).select('-password');
     return { alreadyPaid: true, payment: existing, user };
   }
@@ -215,19 +232,46 @@ export async function fulfillPaidOrder({ orderId, paymentId, signature = '' }) {
 /**
  * Idempotently revokes benefits when a paid order/payment is refunded via Razorpay.
  */
-export async function revokeRefundedPayment({ paymentId = '', orderId = '', refundId = '' }) {
+export async function revokeRefundedPayment({
+  paymentId = '',
+  orderId = '',
+  refundId = '',
+  refundAmountPaise = null,
+}) {
   const matchOr = [];
   if (paymentId) matchOr.push({ razorpayPaymentId: paymentId });
   if (orderId) matchOr.push({ razorpayOrderId: orderId });
   if (!matchOr.length) return { notFound: true };
 
+  const existing = await Payment.findOne({ status: 'paid', $or: matchOr });
+  if (!existing) {
+    return { alreadyHandled: true };
+  }
+
+  const expectedPaise = Number(existing.amountPaise) || 0;
+  const incomingRefundPaise =
+    refundAmountPaise !== null && refundAmountPaise !== undefined && Number(refundAmountPaise) > 0
+      ? Number(refundAmountPaise)
+      : expectedPaise;
+  const cumulativeRefunded = (Number(existing.refundedAmountPaise) || 0) + incomingRefundPaise;
+
+  // Partial refund: record refunded amount without revoking full paid subscription until fully refunded
+  if (expectedPaise > 0 && cumulativeRefunded < expectedPaise) {
+    await Payment.updateOne(
+      { _id: existing._id, status: 'paid' },
+      { $set: { refundedAmountPaise: cumulativeRefunded, razorpayRefundId: refundId || existing.razorpayRefundId } }
+    );
+    return { alreadyHandled: false, partialRefund: true, payment: existing };
+  }
+
   const now = new Date();
   const payment = await Payment.findOneAndUpdate(
-    { status: 'paid', $or: matchOr },
+    { _id: existing._id, status: 'paid' },
     {
       $set: {
         status: 'refunded',
         razorpayRefundId: refundId || '',
+        refundedAmountPaise: Math.max(expectedPaise, cumulativeRefunded),
         refundedAt: now,
       },
     },
@@ -459,6 +503,9 @@ async function verifyAndFulfill({ orderId, paymentId, signature, expectedUserId 
   if (expectedUserId && String(paymentDoc.userId) !== String(expectedUserId)) {
     return { status: 403, body: { error: 'This payment order does not belong to your account' } };
   }
+  if (paymentDoc.status === 'refunded') {
+    return { status: 409, body: { error: 'This payment order was refunded and cannot be re-activated.', code: 'ORDER_REFUNDED' } };
+  }
 
   const expectedSig = crypto
     .createHmac('sha256', env.RAZORPAY_KEY_SECRET)
@@ -473,7 +520,35 @@ async function verifyAndFulfill({ orderId, paymentId, signature, expectedUserId 
     return { status: 400, body: { error: 'Invalid Razorpay payment signature', code: 'INVALID_SIGNATURE' } };
   }
 
+  // Server-to-server verification against Razorpay Payments API (amount, currency, order binding, captured status)
+  if (paymentDoc.status !== 'paid') {
+    try {
+      const rzpPay = await fetchRazorpayPayment(paymentId);
+      const rzpOrder = String(rzpPay?.order_id || '').trim();
+      const rzpStatus = String(rzpPay?.status || '').toLowerCase();
+      const rzpAmount = Number(rzpPay?.amount || 0);
+      const rzpCurrency = String(rzpPay?.currency || '').toUpperCase();
+      const expectedCurrency = String(paymentDoc.currency || 'INR').toUpperCase();
+
+      if (rzpOrder !== orderId) {
+        return { status: 400, body: { error: 'Payment does not match order', code: 'ORDER_MISMATCH' } };
+      }
+      if (rzpAmount !== Number(paymentDoc.amountPaise) || rzpCurrency !== expectedCurrency) {
+        return { status: 400, body: { error: 'Payment amount or currency mismatch', code: 'AMOUNT_MISMATCH' } };
+      }
+      if (rzpStatus !== 'captured') {
+        return { status: 402, body: { error: `Payment is not captured yet (status: ${rzpStatus || 'unknown'}).`, code: 'PAYMENT_NOT_CAPTURED' } };
+      }
+    } catch (fetchErr) {
+      console.error('[billing.verify] Razorpay payment lookup failed:', fetchErr?.response?.data?.error?.description || fetchErr?.message);
+      return { status: 502, body: { error: 'Unable to confirm payment with Razorpay right now. Your plan will activate automatically once confirmed.' } };
+    }
+  }
+
   const result = await fulfillPaidOrder({ orderId, paymentId, signature });
+  if (result.refunded) {
+    return { status: 409, body: { error: 'This payment order was refunded and cannot be re-activated.', code: 'ORDER_REFUNDED' } };
+  }
   if (result.notFound) {
     return { status: 404, body: { error: 'Order or user not found' } };
   }
@@ -556,10 +631,12 @@ router.post('/webhook', async (req, res) => {
     }
 
     const receivedSig = String(req.headers['x-razorpay-signature'] || '').trim();
-    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+    if (typeof req.rawBody !== 'string' || !req.rawBody) {
+      return res.status(400).json({ error: 'Missing raw webhook body' });
+    }
     const expectedSig = crypto
       .createHmac('sha256', env.RAZORPAY_WEBHOOK_SECRET)
-      .update(rawBody)
+      .update(req.rawBody)
       .digest('hex');
 
     if (!timingSafeEqualHex(expectedSig, receivedSig)) {
@@ -567,6 +644,18 @@ router.post('/webhook', async (req, res) => {
     }
 
     const event = String(req.body?.event || '');
+    const webhookEventId = String(req.headers['x-razorpay-event-id'] || '').trim();
+    if (webhookEventId) {
+      try {
+        await PaymentWebhookEvent.create({ _id: webhookEventId, provider: 'razorpay', event });
+      } catch (dupErr) {
+        if (dupErr?.code === 11000) {
+          return res.json({ status: 'duplicate_ignored' });
+        }
+        throw dupErr;
+      }
+    }
+
     const paymentEntity = req.body?.payload?.payment?.entity;
     const orderEntity = req.body?.payload?.order?.entity;
     const refundEntity = req.body?.payload?.refund?.entity;
@@ -574,7 +663,30 @@ router.post('/webhook', async (req, res) => {
     const paymentId = paymentEntity?.id || '';
 
     if ((event === 'payment.captured' || event === 'order.paid') && orderId && paymentId) {
-      await fulfillPaidOrder({ orderId, paymentId, signature: 'webhook_verified' });
+      const paymentDoc = await Payment.findOne({ razorpayOrderId: orderId });
+      if (paymentDoc && paymentDoc.status !== 'refunded') {
+        const expectedAmount = Number(paymentDoc.amountPaise || 0);
+        const expectedCurrency = String(paymentDoc.currency || 'INR').toUpperCase();
+        const entityAmount = Number(paymentEntity?.amount ?? orderEntity?.amount_paid ?? 0);
+        const entityCurrency = String(paymentEntity?.currency || orderEntity?.currency || '').toUpperCase();
+        const isCaptured =
+          (paymentEntity && String(paymentEntity.status || '').toLowerCase() === 'captured') ||
+          (orderEntity && String(orderEntity.status || '').toLowerCase() === 'paid');
+
+        if (isCaptured && entityAmount === expectedAmount && entityCurrency === expectedCurrency) {
+          await fulfillPaidOrder({ orderId, paymentId, signature: 'webhook_verified' });
+        } else {
+          console.warn('[billing.webhook] Skipping fulfillment due to status/amount/currency mismatch', {
+            orderId,
+            paymentId,
+            isCaptured,
+            entityAmount,
+            expectedAmount,
+            entityCurrency,
+            expectedCurrency,
+          });
+        }
+      }
     } else if (event === 'payment.failed' && orderId) {
       await Payment.updateOne(
         { razorpayOrderId: orderId, status: 'created' },
@@ -588,7 +700,13 @@ router.post('/webhook', async (req, res) => {
     } else if (event === 'refund.processed' || event === 'refund.created') {
       const refundId = refundEntity?.id || '';
       const refundPaymentId = refundEntity?.payment_id || paymentId || '';
-      await revokeRefundedPayment({ paymentId: refundPaymentId, orderId, refundId });
+      const refundAmountPaise = refundEntity?.amount ?? null;
+      await revokeRefundedPayment({
+        paymentId: refundPaymentId,
+        orderId,
+        refundId,
+        refundAmountPaise,
+      });
     }
 
     return res.json({ status: 'ok' });
@@ -657,7 +775,7 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
     }
 
     const receiptBundleId = String(appleResp?.receipt?.bundle_id || '').trim();
-    if (receiptBundleId && receiptBundleId !== env.APPLE_BUNDLE_ID) {
+    if (!receiptBundleId || receiptBundleId !== env.APPLE_BUNDLE_ID) {
       return res.status(403).json({
         code: 'APPLE_BUNDLE_MISMATCH',
         error: 'Apple receipt does not belong to AISA™.',
@@ -694,6 +812,14 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
       return res.status(400).json({ error: 'Missing transaction_id in verified Apple receipt' });
     }
 
+    if (matchedTx.cancellation_date_ms || matchedTx.revocation_date_ms) {
+      return res.status(400).json({
+        code: 'APPLE_TRANSACTION_REVOKED',
+        error: 'This Apple purchase was refunded or revoked.',
+        message: 'This Apple purchase was refunded or revoked.',
+      });
+    }
+
     const appleExpiresMs = Number(matchedTx.expires_date_ms || 0);
     if (skuCfg.itemType === 'plan' && appleExpiresMs > 0 && appleExpiresMs <= Date.now()) {
       return res.status(400).json({
@@ -704,20 +830,6 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
     }
 
     const appleOrderKey = `apple_${origTxId}_${txId}`;
-    const existingPaid = await Payment.findOne({ razorpayOrderId: appleOrderKey, status: 'paid' });
-    if (existingPaid) {
-      const freshUser = await User.findById(req.user.id).select('-password');
-      const usageSummary = getEffectiveUsage(freshUser);
-      return res.json({
-        success: true,
-        alreadyPaid: true,
-        plan: usageSummary.planId,
-        subscription: freshUser.subscription,
-        usageSummary,
-        transactionId: txId,
-      });
-    }
-
     const pricing = computeGstPricing(skuCfg.baseInr);
     const now = new Date();
     const newExpiresAt =
@@ -727,36 +839,47 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
           : new Date(now.getTime() + skuCfg.durationDays * 24 * 60 * 60 * 1000)
         : null;
 
-    await Payment.findOneAndUpdate(
-      { razorpayOrderId: appleOrderKey },
-      {
-        $setOnInsert: {
-          userId: req.user.id,
-          planId: skuCfg.planId,
-          itemType: skuCfg.itemType,
-          billingCycle: skuCfg.billingCycle,
-          provider: 'apple_iap',
-          baseAmountPaise: pricing.basePaise,
-          gstPaise: pricing.gstPaise,
-          gstPercent: pricing.gstPercent,
-          amountPaise: pricing.totalPaise,
-          currency: 'INR',
-          razorpayOrderId: appleOrderKey,
-          razorpayPaymentId: txId,
-          razorpaySignature: 'apple_receipt_verified',
-          status: 'paid',
-          paidAt: now,
-          expiresAt: newExpiresAt,
-          notes: {
-            itemName: skuCfg.name,
-            productId,
-            originalTransactionId: origTxId,
-            environment: appleResp.environment || 'Production',
-          },
+    // Atomic insert prevents TOCTOU duplicate-credit race on concurrent /verify-apple calls
+    try {
+      await Payment.create({
+        userId: req.user.id,
+        planId: skuCfg.planId,
+        itemType: skuCfg.itemType,
+        billingCycle: skuCfg.billingCycle,
+        provider: 'apple_iap',
+        baseAmountPaise: pricing.basePaise,
+        gstPaise: pricing.gstPaise,
+        gstPercent: pricing.gstPercent,
+        amountPaise: pricing.totalPaise,
+        currency: 'INR',
+        razorpayOrderId: appleOrderKey,
+        razorpayPaymentId: txId,
+        razorpaySignature: 'apple_receipt_verified',
+        status: 'paid',
+        paidAt: now,
+        expiresAt: newExpiresAt,
+        notes: {
+          itemName: skuCfg.name,
+          productId,
+          originalTransactionId: origTxId,
+          environment: appleResp.environment || 'Production',
         },
-      },
-      { upsert: true, new: true }
-    );
+      });
+    } catch (insertErr) {
+      if (insertErr?.code === 11000) {
+        const freshUser = await User.findById(req.user.id).select('-password');
+        const usageSummary = getEffectiveUsage(freshUser);
+        return res.json({
+          success: true,
+          alreadyPaid: true,
+          plan: usageSummary.planId,
+          subscription: freshUser.subscription,
+          usageSummary,
+          transactionId: txId,
+        });
+      }
+      throw insertErr;
+    }
 
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ error: 'User not found' });

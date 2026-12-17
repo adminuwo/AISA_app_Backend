@@ -22,10 +22,37 @@ import {
   sendResetPasswordOTPEmail,
   welcomeEmail,
 } from '../services/email.service.js';
-import { getEffectiveUsage, resolveEffectivePlanId } from '../services/usage.service.js';
+import { checkBurstLimit, getClientIp, getEffectiveUsage, resolveEffectivePlanId } from '../services/usage.service.js';
 
 const router = Router();
 const fail = (res, status, error) => res.status(status).json({ error, message: error });
+const MAX_OTP_ATTEMPTS = 5;
+
+function hashOtp(email, otp) {
+  const secret = env.JWT_SECRET || 'otp_hmac_fallback';
+  return crypto.createHmac('sha256', secret).update(`${normEmail(email)}:${String(otp || '').trim()}`).digest('hex');
+}
+
+function timingSafeStrEqual(a, b) {
+  const s1 = String(a || '');
+  const s2 = String(b || '');
+  if (!s1 || s1.length !== s2.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(s1, 'utf8'), Buffer.from(s2, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+function matchesStoredOtp(stored, email, otp) {
+  const cleanStored = String(stored || '').trim();
+  const cleanOtp = String(otp || '').trim();
+  if (!cleanStored || !cleanOtp) return false;
+  if (cleanStored.length === 64 && /^[a-f0-9]+$/i.test(cleanStored)) {
+    return timingSafeStrEqual(cleanStored, hashOtp(email, cleanOtp));
+  }
+  return timingSafeStrEqual(cleanStored, cleanOtp);
+}
 
 const APPLE_KEYS_URL = 'https://appleid.apple.com/auth/keys';
 const APPLE_ISSUER = 'https://appleid.apple.com';
@@ -191,16 +218,20 @@ router.post('/signup', async (req, res) => {
 /* ---------- POST /login ---------- */
 router.post('/login', async (req, res) => {
   try {
+    const ip = getClientIp(req);
     const email = normEmail(req.body.email);
     const password = String(req.body.password || '');
     if (!email || !password) return fail(res, 400, 'Email and password are required');
 
-    const user = await User.findOne({ email });
-    if (!user) return fail(res, 404, 'No account exists with this email.');
-    if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
-    if (!(await bcrypt.compare(password, user.password))) {
-      return fail(res, 401, 'Incorrect password. Please try again.');
+    if (!checkBurstLimit(`login:ip:${ip}`, 20) || !checkBurstLimit(`login:email:${email}`, 10)) {
+      return fail(res, 429, 'Too many login attempts. Please wait a minute and try again.');
     }
+
+    const user = await User.findOne({ email });
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      return fail(res, 401, 'Invalid email or password.');
+    }
+    if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
 
     const token = signToken(user);
     user.lastLogin = new Date();
@@ -239,23 +270,40 @@ router.post('/google', async (req, res) => {
         const audience = GOOGLE_ALLOWED_AUDIENCES;
         const ticket = await new OAuth2Client(env.GOOGLE_CLIENT_ID).verifyIdToken({ idToken, audience });
         const p = ticket.getPayload();
-        email = p?.email;
-        name = p?.name;
-        picture = p?.picture;
+        if (p?.email && p?.email_verified === true) {
+          email = p.email;
+          name = p.name;
+          picture = p.picture;
+        }
       } catch (e) {
         if (!accessToken) throw e;
       }
     }
     if (!email && accessToken) {
-      const { data } = await axios.get('https://www.googleapis.com/oauth2/v3/userinfo', {
+      // Verify the access_token belongs to one of AISA's registered OAuth clients (prevents third-party token reuse)
+      const { data: tokenInfo } = await axios.get('https://oauth2.googleapis.com/tokeninfo', {
         params: { access_token: accessToken },
         timeout: 10000,
       });
-      email = data.email;
-      name = data.name;
-      picture = data.picture;
+      const tokenAud = String(tokenInfo?.aud || tokenInfo?.azp || '').trim();
+      const isVerified = tokenInfo?.email_verified === true || tokenInfo?.email_verified === 'true';
+      if (!tokenAud || !GOOGLE_ALLOWED_AUDIENCES.includes(tokenAud)) {
+        return fail(res, 401, 'Google access token audience is not authorized for AISA™.');
+      }
+      if (!isVerified) {
+        return fail(res, 401, 'Google email address must be verified.');
+      }
+      const { data } = await axios.get('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        timeout: 10000,
+      });
+      if (data?.email && data?.email_verified === true) {
+        email = data.email;
+        name = data.name;
+        picture = data.picture;
+      }
     }
-    if (!email) return fail(res, 400, 'Missing valid Google token or email');
+    if (!email) return fail(res, 401, 'Missing valid verified Google token or email');
 
     email = normEmail(email);
     const googleName = String(name || '').trim();
@@ -321,16 +369,18 @@ router.post('/apple', async (req, res) => {
     }
 
     const appleId = String(verified.sub || '').trim();
-    const tokenEmail = verified.email ? normEmail(verified.email) : '';
-    const bodyEmail = req.body?.email ? normEmail(req.body.email) : '';
-    const resolvedEmail = tokenEmail || bodyEmail;
+    const isAppleEmailVerified =
+      verified.email_verified === true || verified.email_verified === 'true';
+    // SECURITY: Never trust client-supplied req.body.email for account lookup/linking (prevents account takeover)
+    const verifiedTokenEmail =
+      verified.email && isAppleEmailVerified ? normEmail(verified.email) : '';
     const parsedName = parseAppleFullName(req.body?.fullName);
 
     let user = await User.findOne({ appleId });
     let isNew = false;
 
-    if (!user && resolvedEmail) {
-      user = await User.findOne({ email: resolvedEmail });
+    if (!user && verifiedTokenEmail) {
+      user = await User.findOne({ email: verifiedTokenEmail });
       if (user && !user.appleId) {
         user.appleId = appleId;
       }
@@ -338,7 +388,7 @@ router.post('/apple', async (req, res) => {
 
     if (!user) {
       isNew = true;
-      const fallbackEmail = resolvedEmail || `${appleId}@privaterelay.appleid.com`;
+      const fallbackEmail = verifiedTokenEmail || `${appleId}@privaterelay.appleid.com`;
       const fallbackName =
         parsedName ||
         (fallbackEmail.includes('@') && !fallbackEmail.endsWith('@privaterelay.appleid.com')
@@ -450,14 +500,25 @@ router.delete('/sessions/:fingerprint', verifyToken, async (req, res) => {
 /* ---------- POST /forgot-password ---------- */
 router.post('/forgot-password', async (req, res) => {
   const email = normEmail(req.body.email);
+  const ip = getClientIp(req);
   try {
     if (!email) return fail(res, 400, 'Email is required');
-    const user = await User.findOne({ email }).select('+resetPasswordOTP +resetPasswordOTPExpires');
-    if (!user) return fail(res, 404, 'No account exists with this email.');
+    if (!checkBurstLimit(`forgot:ip:${ip}`, 8) || !checkBurstLimit(`forgot:email:${email}`, 3)) {
+      return fail(res, 429, 'Too many password reset requests. Please wait a minute and try again.');
+    }
+
+    const user = await User.findOne({ email }).select(
+      '+resetPasswordOTP +resetPasswordOTPExpires +resetPasswordOTPAttempts'
+    );
+    // Generic response prevents email enumeration
+    if (!user) {
+      return res.json({ message: 'If an account exists with this email, a reset OTP has been sent.' });
+    }
 
     const otp = generateOTP();
-    user.resetPasswordOTP = otp;
+    user.resetPasswordOTP = hashOtp(email, otp);
     user.resetPasswordOTPExpires = new Date(Date.now() + 10 * 60 * 1000);
+    user.resetPasswordOTPAttempts = 0;
     await user.save();
 
     try {
@@ -465,6 +526,7 @@ router.post('/forgot-password', async (req, res) => {
     } catch (mailErr) {
       user.resetPasswordOTP = undefined;
       user.resetPasswordOTPExpires = undefined;
+      user.resetPasswordOTPAttempts = 0;
       await user.save();
       return fail(res, 500, 'Email could not be sent');
     }
@@ -478,12 +540,39 @@ router.post('/forgot-password', async (req, res) => {
 /* ---------- POST /verify-otp (check only) ---------- */
 router.post('/verify-otp', async (req, res) => {
   try {
-    const user = await User.findOne({
-      email: normEmail(req.body.email),
-      resetPasswordOTP: String(req.body.otp || '').trim(),
-      resetPasswordOTPExpires: { $gt: new Date() },
-    });
-    if (!user) return fail(res, 400, 'Invalid or expired OTP');
+    const email = normEmail(req.body.email);
+    const otp = String(req.body.otp || '').trim();
+    const ip = getClientIp(req);
+    if (!email || !otp) return fail(res, 400, 'Email and OTP are required');
+    if (!checkBurstLimit(`verify_otp:ip:${ip}`, 10) || !checkBurstLimit(`verify_otp:email:${email}`, 6)) {
+      return fail(res, 429, 'Too many OTP attempts. Please wait a minute and try again.');
+    }
+
+    const user = await User.findOne({ email }).select(
+      '+resetPasswordOTP +resetPasswordOTPExpires +resetPasswordOTPAttempts'
+    );
+    if (
+      !user ||
+      !user.resetPasswordOTP ||
+      !user.resetPasswordOTPExpires ||
+      user.resetPasswordOTPExpires <= new Date()
+    ) {
+      return fail(res, 400, 'Invalid or expired OTP');
+    }
+
+    if (!matchesStoredOtp(user.resetPasswordOTP, email, otp)) {
+      const nextAttempts = (Number(user.resetPasswordOTPAttempts) || 0) + 1;
+      if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+        user.resetPasswordOTP = undefined;
+        user.resetPasswordOTPExpires = undefined;
+        user.resetPasswordOTPAttempts = 0;
+      } else {
+        user.resetPasswordOTPAttempts = nextAttempts;
+      }
+      await user.save().catch(() => {});
+      return fail(res, 400, 'Invalid or expired OTP');
+    }
+
     res.json({ message: 'OTP Verified Successfully' });
   } catch (err) {
     fail(res, 500, 'Server error during OTP verification');
@@ -496,15 +585,37 @@ router.post('/verify-reset-otp', async (req, res) => {
     const email = normEmail(req.body.email);
     const otp = String(req.body.otp || '').trim();
     const newPassword = String(req.body.newPassword || '');
+    const ip = getClientIp(req);
     if (!email || !otp) return fail(res, 400, 'Email and OTP are required');
     if (newPassword.length < 6) return fail(res, 400, 'Password must be at least 6 characters');
+    if (!checkBurstLimit(`reset_otp:ip:${ip}`, 10) || !checkBurstLimit(`reset_otp:email:${email}`, 6)) {
+      return fail(res, 429, 'Too many OTP attempts. Please wait a minute and try again.');
+    }
 
-    const user = await User.findOne({
-      email,
-      resetPasswordOTP: otp,
-      resetPasswordOTPExpires: { $gt: new Date() },
-    }).select('+resetPasswordOTP +resetPasswordOTPExpires');
-    if (!user) return fail(res, 400, 'Invalid or expired OTP');
+    const user = await User.findOne({ email }).select(
+      '+resetPasswordOTP +resetPasswordOTPExpires +resetPasswordOTPAttempts'
+    );
+    if (
+      !user ||
+      !user.resetPasswordOTP ||
+      !user.resetPasswordOTPExpires ||
+      user.resetPasswordOTPExpires <= new Date()
+    ) {
+      return fail(res, 400, 'Invalid or expired OTP');
+    }
+
+    if (!matchesStoredOtp(user.resetPasswordOTP, email, otp)) {
+      const nextAttempts = (Number(user.resetPasswordOTPAttempts) || 0) + 1;
+      if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+        user.resetPasswordOTP = undefined;
+        user.resetPasswordOTPExpires = undefined;
+        user.resetPasswordOTPAttempts = 0;
+      } else {
+        user.resetPasswordOTPAttempts = nextAttempts;
+      }
+      await user.save().catch(() => {});
+      return fail(res, 400, 'Invalid or expired OTP');
+    }
 
     user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
     user.passwordChangedAt = new Date();
@@ -515,6 +626,7 @@ router.post('/verify-reset-otp', async (req, res) => {
     user.markModified('knownDevices');
     user.resetPasswordOTP = undefined;
     user.resetPasswordOTPExpires = undefined;
+    user.resetPasswordOTPAttempts = 0;
     await user.save();
     void sendPasswordResetSuccessEmail(user.email, user.name).catch(() => {});
     res.json({ message: 'Password Reset Successfully' });

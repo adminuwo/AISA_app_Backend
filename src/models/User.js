@@ -34,9 +34,12 @@ const userSchema = new mongoose.Schema(
     role: { type: String, default: 'user' },
     chatSessions: [{ type: mongoose.Schema.Types.ObjectId, ref: 'ChatSession' }],
     verificationCode: { type: String, select: false },
+    verificationCodeExpires: { type: Date, select: false },
+    verificationCodeAttempts: { type: Number, default: 0, select: false },
     isBlocked: { type: Boolean, default: false },
     resetPasswordOTP: { type: String, select: false },
     resetPasswordOTPExpires: { type: Date, select: false },
+    resetPasswordOTPAttempts: { type: Number, default: 0, select: false },
     resetPasswordToken: { type: String, select: false },
     resetPasswordExpires: { type: Date, select: false },
     isVendor: { type: Boolean, default: false },
@@ -73,7 +76,7 @@ const userSchema = new mongoose.Schema(
     plan: { type: String, default: 'free' },
     subscription: {
       billingCycle: { type: String, enum: ['none', 'monthly', 'yearly'], default: 'none' },
-      status: { type: String, enum: ['free', 'active', 'expired'], default: 'free' },
+      status: { type: String, enum: ['free', 'active', 'expired', 'refunded'], default: 'free' },
       startedAt: { type: Date, default: null },
       expiresAt: { type: Date, default: null },
       lastOrderId: { type: String, default: '' },
@@ -114,8 +117,11 @@ const userSchema = new mongoose.Schema(
 const STRIPPED = [
   'password',
   'verificationCode',
+  'verificationCodeExpires',
+  'verificationCodeAttempts',
   'resetPasswordOTP',
   'resetPasswordOTPExpires',
+  'resetPasswordOTPAttempts',
   'resetPasswordToken',
   'resetPasswordExpires',
   'chatLockPinHash',
@@ -131,7 +137,7 @@ userSchema.set('toJSON', {
 });
 
 export const USER_SAFE_SELECT =
-  '-password -verificationCode -resetPasswordOTP -resetPasswordOTPExpires -resetPasswordToken -resetPasswordExpires -expoPushTokens -knownDevices -chatLockPinHash';
+  '-password -verificationCode -verificationCodeExpires -verificationCodeAttempts -resetPasswordOTP -resetPasswordOTPExpires -resetPasswordOTPAttempts -resetPasswordToken -resetPasswordExpires -expoPushTokens -knownDevices -chatLockPinHash';
 
 export const sanitizeUserObject = (obj) => {
   const o = { ...obj };

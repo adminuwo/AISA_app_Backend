@@ -7,6 +7,7 @@ import Reminder from '../models/Reminder.js';
 import PersonalTask from '../models/PersonalTask.js';
 import { verifyToken } from '../middleware/auth.js';
 import { storeUserAvatar } from '../services/avatar.service.js';
+import { deleteBlobsByPaths } from '../services/azureBlob.service.js';
 import { sendAccountDeletedEmail } from '../services/email.service.js';
 import { getPlanConfig } from '../config/plans.js';
 import { getEffectiveUsage, resolveEffectivePlanId } from '../services/usage.service.js';
@@ -43,12 +44,25 @@ router.put('/profile', async (req, res) => {
     if (b.email && String(b.email).trim()) {
       const email = normEmail(b.email);
       if (email !== user.email) {
-        if (!/^\S+@\S+\.\S+$/.test(email)) return msg(res, 400, 'Please enter a valid email address');
-        if (await User.exists({ email, _id: { $ne: user._id } })) return msg(res, 400, 'Email is already in use');
-        user.email = email;
+        return msg(
+          res,
+          400,
+          'Direct email changes are disabled for security. Please contact support to change your verified email.'
+        );
       }
     }
-    if (b.avatar !== undefined) user.avatar = b.avatar;
+    if (b.avatar !== undefined) {
+      const av = String(b.avatar || '').trim();
+      const isSafeAvatar =
+        av === '' ||
+        av === '/User.jpeg' ||
+        av.startsWith('https://') ||
+        (av.startsWith('data:image/') && av.length <= 512 * 1024);
+      if (!isSafeAvatar) {
+        return msg(res, 400, 'Invalid avatar URL or image data');
+      }
+      user.avatar = av || '/User.jpeg';
+    }
     if (b.bio !== undefined) user.bio = b.bio;
     if (b.description !== undefined) user.description = b.description;
     if (b.companyName) user.companyName = b.companyName;
@@ -91,11 +105,36 @@ router.delete('/me', async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ error: 'User not found', message: 'User not found' });
+
+    // Collect all user chat media blob paths before deleting MongoDB sessions
+    const sessions = await ChatSession.find({ userId: user._id })
+      .select('sessionImages sessionDocuments messages.attachments')
+      .lean();
+    const blobPaths = [];
+    for (const s of sessions) {
+      for (const img of s.sessionImages || []) {
+        if (img?.storagePath) blobPaths.push(img.storagePath);
+      }
+      for (const doc of s.sessionDocuments || []) {
+        if (doc?.storagePath) blobPaths.push(doc.storagePath);
+      }
+      for (const m of s.messages || []) {
+        for (const att of m?.attachments || []) {
+          if (att?.storagePath || att?.url) blobPaths.push(att.storagePath || att.url);
+        }
+      }
+    }
+
     await Promise.all([
       ChatSession.deleteMany({ userId: user._id }),
       Notification.deleteMany({ userId: user._id }),
       Reminder.deleteMany({ userId: user._id }),
       PersonalTask.deleteMany({ user: user._id }),
+      blobPaths.length > 0
+        ? deleteBlobsByPaths(blobPaths).catch((blobErr) => {
+            console.warn('[user.delete] Azure blob cleanup warning:', blobErr?.message || blobErr);
+          })
+        : Promise.resolve(),
     ]);
     await User.findByIdAndDelete(user._id);
     void sendAccountDeletedEmail(user.email, user.name).catch(() => {});
@@ -187,6 +226,31 @@ router.put('/ai-profile', async (req, res) => {
   }
 });
 
+const ALLOWED_PERSONALIZATION_KEYS = new Set([
+  'theme',
+  'language',
+  'countryCode',
+  'region',
+  'voiceId',
+  'voicePresetId',
+  'voiceRate',
+  'voicePitch',
+  'autoSpeakReplies',
+  'saveHistory',
+  'memoryEnabled',
+  'notifications',
+  'fontSize',
+  'compactMode',
+  'onboardingCompleted',
+  'onboardingSnoozed',
+  'chatsSinceOnboardingSkip',
+  'onboardingProfile',
+  'cookieConsent',
+  'personalization',
+  'general',
+  'account',
+]);
+
 /* PUT /personalizations  { personalizations } */
 router.put('/personalizations', async (req, res) => {
   try {
@@ -194,9 +258,20 @@ router.put('/personalizations', async (req, res) => {
     if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
       return res.status(400).json({ error: 'personalizations object is required', message: 'personalizations object is required' });
     }
+    const serializedLen = Buffer.byteLength(JSON.stringify(incoming), 'utf8');
+    if (serializedLen > 32 * 1024) {
+      return res.status(413).json({ error: 'Personalizations payload too large (max 32 KB)', message: 'Personalizations payload too large (max 32 KB)' });
+    }
+    const sanitized = {};
+    for (const [k, v] of Object.entries(incoming)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (ALLOWED_PERSONALIZATION_KEYS.has(k)) {
+        sanitized[k] = v;
+      }
+    }
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ error: 'User not found', message: 'User not found' });
-    user.personalizations = { ...(user.personalizations || {}), ...incoming };
+    user.personalizations = { ...(user.personalizations || {}), ...sanitized };
     user.markModified('personalizations');
     await user.save();
     res.json({ success: true, personalizations: user.personalizations });

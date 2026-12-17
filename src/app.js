@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
+import { env, isProd } from './config/env.js';
 import { requireDb, notFound, errorHandler } from './middleware/error.js';
 import authRoutes from './routes/auth.routes.js';
 import emailVerificationRoutes from './routes/emailVerification.routes.js';
@@ -16,12 +17,48 @@ import feedbackRoutes from './routes/feedback.routes.js';
 import billingRoutes from './routes/billing.routes.js';
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// Native mobile requests carry no Origin header and are always allowed; browsers are allowed too.
+// Global security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  next();
+});
+
+const ALLOWED_ORIGINS = new Set(
+  [
+    'https://aisa24.com',
+    'https://www.aisa24.com',
+    'https://api.aisa24.com',
+    'https://aimall24.com',
+    'https://www.aimall24.com',
+    env.FRONTEND_URL,
+    env.PUBLIC_BASE_URL,
+  ]
+    .map((u) => String(u || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
+
+function isOriginAllowed(origin) {
+  if (!origin) return true; // Native iOS/Android apps and server-to-server webhooks omit Origin
+  const normalized = String(origin).trim().replace(/\/+$/, '');
+  if (ALLOWED_ORIGINS.has(normalized)) return true;
+  if (!isProd && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
 app.use(
   cors({
-    origin: true,
+    origin: (origin, callback) => {
+      if (isOriginAllowed(origin)) return callback(null, true);
+      return callback(null, false);
+    },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Fingerprint', 'X-Device-Label', 'Accept'],

@@ -15,10 +15,9 @@ export function getIstMonthKey(date = new Date()) {
   return getIstDayKey(date).slice(0, 7);
 }
 
-/** Extracts normalized client IP behind Azure Container Apps / proxy. */
+/** Extracts normalized client IP using Express's trusted proxy resolution (prevents X-Forwarded-For spoofing). */
 export function getClientIp(req) {
-  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const raw = xff || req.ip || req.socket?.remoteAddress || 'anon';
+  const raw = String(req.ip || req.socket?.remoteAddress || 'anon').trim();
   return raw.replace(/^::ffff:/, '').trim() || 'anon';
 }
 

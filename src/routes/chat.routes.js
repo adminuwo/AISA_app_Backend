@@ -505,7 +505,6 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
         images: effectiveImages,
         extractedDocs,
         systemInstruction: await buildSystemInstruction({
-          systemInstruction: b.systemInstruction,
           language: b.language,
           detectedLanguage,
           hasFiles: hasFiles || Boolean(documentContext) || hydratedSessionImages.length > 0,

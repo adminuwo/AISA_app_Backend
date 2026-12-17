@@ -23,13 +23,17 @@ export async function connectDB() {
     throw new Error('MONGODB_ATLAS_URI is not set');
   }
   const opts = {
+    maxPoolSize: env.MONGO_MAX_POOL_SIZE,
+    minPoolSize: 2,
+    maxIdleTimeMS: 60_000,
     serverSelectionTimeoutMS: 10000,
     socketTimeoutMS: 30000,
     connectTimeoutMS: 10000,
+    compressors: ['zlib'],
     family: 4,
   };
   await connectWithDnsFallback(() => mongoose.connect(env.MONGO_URI, opts));
-  console.log(`✅ Primary MongoDB connected (${mongoose.connection.name})`);
+  console.log(`✅ Primary MongoDB connected (${mongoose.connection.name}, maxPoolSize=${opts.maxPoolSize})`);
 
   if (env.MARKETPLACE_MONGO_URI) {
     await connectWithDnsFallback(() => marketplaceConn.openUri(env.MARKETPLACE_MONGO_URI, opts));
@@ -38,3 +42,4 @@ export async function connectDB() {
 }
 
 export const isDbReady = () => mongoose.connection.readyState === 1;
+export const isMarketplaceDbReady = () => marketplaceConn.readyState === 1;

@@ -11,6 +11,9 @@ if (!env.JWT_SECRET || env.JWT_SECRET === 'fallback_secret') {
 const server = app.listen(env.PORT, '0.0.0.0', () => {
   console.log(`✅ AI Mall backend listening on port ${env.PORT}`);
 });
+// Keep-alive slightly above Azure Container Apps / Cloudflare 60s idle timeout to prevent 502 races
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
 connectDB().catch((err) => {
   console.error('⚠️  MongoDB connection failed:', err.message);

@@ -14,6 +14,10 @@ const notificationSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+notificationSchema.index({ userId: 1, createdAt: -1 });
+notificationSchema.index({ userId: 1, role: 1, createdAt: -1 });
+notificationSchema.index({ userId: 1, targetId: 1, title: 1, createdAt: -1 });
+
 // Fire an Expo push for every new notification (fire-and-forget).
 notificationSchema.post('save', function (doc) {
   void sendExpoPushNotifications([doc]);

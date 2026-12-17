@@ -57,6 +57,10 @@ async function authenticate(req) {
         return { status: 401, message: 'Session has been logged out on this device.' };
       }
     }
+    // Allowlist check for signed-fp tokens: if the device was evicted/removed from knownDevices, never resurrect its JWT
+    if (boundFp && !device && user.knownDevices.length > 0) {
+      return { status: 401, message: 'Session is no longer active on this device. Please log in again.' };
+    }
   }
 
   req.authTokenFp = boundFp;

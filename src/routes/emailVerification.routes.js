@@ -77,6 +77,7 @@ router.post('/', async (req, res) => {
     }
 
     user.isVerified = true;
+    user.emailVerifiedByProvider = true;
     user.verificationCode = undefined;
     user.verificationCodeExpires = undefined;
     user.verificationCodeAttempts = 0;

@@ -264,18 +264,75 @@ export async function buildSystemInstruction({
 /* ---------------- Attachments ---------------- */
 
 const toArray = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+const MAX_DECODED_DOC_BYTES = 10 * 1024 * 1024;
+const MAX_DOCX_UNCOMPRESSED_BYTES = 30 * 1024 * 1024;
+const MAX_DOCX_ENTRIES = 500;
+const MAX_PDF_PAGES = 120;
+
+/**
+ * Inspects PKZIP Central Directory headers inside a .docx buffer before passing it to mammoth,
+ * blocking ZIP-bomb decompression OOM attacks on small containers without extra dependencies.
+ */
+function assertSafeZipBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) {
+    throw new Error('Invalid Word document archive');
+  }
+  const minPos = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) throw new Error('Invalid Word document zip structure');
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (totalEntries > MAX_DOCX_ENTRIES) {
+    throw new Error('Word document exceeds maximum allowed archive entries');
+  }
+  if (cdOffset + cdSize > buf.length) {
+    throw new Error('Corrupt Word document archive headers');
+  }
+
+  let offset = cdOffset;
+  let totalUncompressed = 0;
+  for (let idx = 0; idx < totalEntries && offset + 46 <= cdOffset + cdSize; idx++) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('Corrupt Word document entry header');
+    }
+    const uncompressedSize = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > MAX_DOCX_UNCOMPRESSED_BYTES) {
+      throw new Error('Word document uncompressed content exceeds safety limit');
+    }
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+}
 
 async function extractSingleDocument(doc) {
   const name = doc.name || 'document';
   const mime = String(doc.mimeType || 'application/pdf').toLowerCase();
   const ext = (name.split('.').pop() || '').toLowerCase();
   try {
-    const buf = Buffer.from(String(doc.base64Data).replace(/^data:[^;]+;base64,/, ''), 'base64');
+    const rawB64 = String(doc.base64Data).replace(/^data:[^;]+;base64,/, '');
+    if (rawB64.length > Math.ceil((MAX_DECODED_DOC_BYTES * 4) / 3) + 16) {
+      throw new Error('Document exceeds 10 MB size limit');
+    }
+    const buf = Buffer.from(rawB64, 'base64');
+    if (buf.length > MAX_DECODED_DOC_BYTES) {
+      throw new Error('Document exceeds 10 MB size limit');
+    }
     let text = '';
     let label = 'Document';
     if (mime.includes('pdf') || ext === 'pdf') {
       const { default: pdfParse } = await import('pdf-parse/lib/pdf-parse.js');
-      text = ((await pdfParse(buf)).text || '').trim();
+      text = ((await pdfParse(buf, { max: MAX_PDF_PAGES })).text || '').trim();
       label = 'PDF Document';
       if (!text) {
         return {
@@ -286,6 +343,7 @@ async function extractSingleDocument(doc) {
         };
       }
     } else if (mime.includes('wordprocessingml') || ext === 'docx') {
+      assertSafeZipBuffer(buf);
       const mammoth = await import('mammoth');
       text = ((await mammoth.extractRawText({ buffer: buf })).value || '').trim();
       label = 'Word Document';

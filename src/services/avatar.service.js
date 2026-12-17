@@ -11,14 +11,23 @@ import {
 const cloudinaryConfigured = () =>
   Boolean(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
 
+const MAX_AVATAR_BYTES = 8 * 1024 * 1024;
+const MAX_AVATAR_INPUT_PIXELS = 25_000_000; // ~5000x5000 max to prevent pixel-bomb OOM
+
 /**
  * Resizes the image to 256x256 WebP and uploads it to Cloudinary.
  * Falls back to a data URI when Cloudinary is unavailable.
  */
 export async function storeUserAvatar(imageBase64, userId) {
   const raw = String(imageBase64).replace(/^data:[^;]+;base64,/, '');
+  if (raw.length > Math.ceil((MAX_AVATAR_BYTES * 4) / 3) + 16) {
+    throw new Error('Avatar image exceeds maximum allowed size (8 MB)');
+  }
   const input = Buffer.from(raw, 'base64');
-  const webp = await sharp(input)
+  if (input.length === 0 || input.length > MAX_AVATAR_BYTES) {
+    throw new Error('Avatar image exceeds maximum allowed size (8 MB)');
+  }
+  const webp = await sharp(input, { limitInputPixels: MAX_AVATAR_INPUT_PIXELS })
     .rotate()
     .resize(256, 256, { fit: 'cover' })
     .webp({ quality: 80 })

@@ -183,17 +183,31 @@ async function linkGuestSessionsToUser(user, req) {
 /* ---------- POST /signup ---------- */
 router.post('/signup', async (req, res) => {
   try {
-    const name = String(req.body.name || '').trim();
+    const ip = getClientIp(req);
+    const name = String(req.body.name || '').trim().slice(0, 80);
     const email = normEmail(req.body.email);
     const password = String(req.body.password || '');
     if (!name || !email || !password) return fail(res, 400, 'Name, email and password are required');
-    if (!/^\S+@\S+\.\S+$/.test(email)) return fail(res, 400, 'Please enter a valid email address');
-    if (password.length < 6) return fail(res, 400, 'Password must be at least 6 characters');
+    if (email.length > 160 || !/^\S+@\S+\.\S+$/.test(email)) return fail(res, 400, 'Please enter a valid email address');
+    if (password.length < 6 || password.length > 128) return fail(res, 400, 'Password must be between 6 and 128 characters');
+
+    if (
+      !checkBurstLimit(`signup:ip:${ip}`, 5, 15 * 60_000) ||
+      !checkBurstLimit(`signup:email:${email}`, 3, 15 * 60_000)
+    ) {
+      return fail(res, 429, 'Too many signup attempts. Please wait a few minutes and try again.');
+    }
 
     if (await User.findOne({ email })) return fail(res, 400, 'User Already Exists With This Email');
 
     const hashed = await bcrypt.hash(password, await bcrypt.genSalt(10));
-    const user = await User.create({ name, email, password: hashed, isVerified: true });
+    const user = await User.create({
+      name,
+      email,
+      password: hashed,
+      isVerified: true,
+      emailVerifiedByProvider: false,
+    });
     await recordDeviceAndNotify(user, req, { isSignup: true });
     await linkGuestSessionsToUser(user, req);
     void detectAndSaveUserLocation(user, req);
@@ -318,10 +332,24 @@ router.post('/google', async (req, res) => {
         email,
         avatar: picture || '/User.jpeg',
         isVerified: true,
+        emailVerifiedByProvider: true,
         password: crypto.randomBytes(16).toString('hex'),
       });
     } else {
       if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
+      // SECURITY: Prevent Pre-Account Takeover (email squatting via unverified /signup before victim uses Google OAuth)
+      if (!user.emailVerifiedByProvider) {
+        const now = new Date();
+        user.password = crypto.randomBytes(16).toString('hex');
+        user.passwordChangedAt = now;
+        user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
+        user.knownDevices.forEach((d) => {
+          d.isActive = false;
+          d.loggedOutAt = now;
+        });
+        user.markModified('knownDevices');
+        user.emailVerifiedByProvider = true;
+      }
       if (googleName) user.name = googleName;
       if (picture && (!user.avatar || user.avatar === '/User.jpeg')) user.avatar = picture;
     }
@@ -384,6 +412,18 @@ router.post('/apple', async (req, res) => {
       if (user && !user.appleId) {
         user.appleId = appleId;
       }
+      if (user && !user.emailVerifiedByProvider) {
+        const now = new Date();
+        user.password = crypto.randomBytes(16).toString('hex');
+        user.passwordChangedAt = now;
+        user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
+        user.knownDevices.forEach((d) => {
+          d.isActive = false;
+          d.loggedOutAt = now;
+        });
+        user.markModified('knownDevices');
+        user.emailVerifiedByProvider = true;
+      }
     }
 
     if (!user) {
@@ -401,11 +441,13 @@ router.post('/apple', async (req, res) => {
         appleId,
         avatar: '/User.jpeg',
         isVerified: true,
+        emailVerifiedByProvider: true,
         password: crypto.randomBytes(16).toString('hex'),
       });
     } else {
       if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
       if (!user.appleId) user.appleId = appleId;
+      if (verifiedTokenEmail) user.emailVerifiedByProvider = true;
       if (parsedName && (!user.name || user.name === 'Apple User')) {
         user.name = parsedName;
       }
@@ -442,7 +484,10 @@ router.get('/me', verifyToken, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
     if (!user) return fail(res, 404, 'User not found');
-    await recordDeviceAndNotify(user, req, { onlyIfNewDevice: true });
+    // Only record legacy header-based device when JWT does not carry a signed fingerprint
+    if (!req.authTokenFp) {
+      await recordDeviceAndNotify(user, req, { onlyIfNewDevice: true });
+    }
     await touchActiveDevice(user, req);
     const eff = getEffectiveUsage(user);
     res.json({ ...user.toJSON(), plan: eff.planId, usageSummary: eff });
@@ -492,7 +537,7 @@ router.delete('/sessions/:fingerprint', verifyToken, async (req, res) => {
     const user = await User.findById(req.user.id);
     if (!user) return fail(res, 404, 'User not found');
     await markDeviceLoggedOut(user, target);
-    const current = extractDeviceInfo(req).fingerprint;
+    const current = req.authTokenFp || extractDeviceInfo(req).fingerprint;
     res.json({ success: true, sessions: buildActiveSessionsList(user, current), currentFingerprint: current });
   } catch (err) {
     console.error('[revoke]', err);
@@ -622,6 +667,7 @@ router.post('/verify-reset-otp', async (req, res) => {
 
     user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
     user.passwordChangedAt = new Date();
+    user.emailVerifiedByProvider = true;
     user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
     user.knownDevices.forEach((d) => {
       d.isActive = false;

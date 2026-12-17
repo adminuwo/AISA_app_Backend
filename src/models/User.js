@@ -29,6 +29,7 @@ const userSchema = new mongoose.Schema(
     password: { type: String, required: true },
     appleId: { type: String, default: undefined, index: true },
     isVerified: { type: Boolean, default: false },
+    emailVerifiedByProvider: { type: Boolean, default: false },
     avatar: { type: String, default: '/User.jpeg' },
     agents: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Agent' }],
     role: { type: String, default: 'user' },
@@ -111,6 +112,7 @@ const userSchema = new mongoose.Schema(
     passwordChangedAt: Date,
     tokenVersion: { type: Number, default: 0 },
     chatLockPinHash: { type: String, select: false },
+    chatLockPinVerifiedAt: { type: Date, select: false },
   },
   { timestamps: true, minimize: false }
 );
@@ -126,6 +128,7 @@ const STRIPPED = [
   'resetPasswordToken',
   'resetPasswordExpires',
   'chatLockPinHash',
+  'chatLockPinVerifiedAt',
   'expoPushTokens',
   'knownDevices',
 ];
@@ -138,7 +141,7 @@ userSchema.set('toJSON', {
 });
 
 export const USER_SAFE_SELECT =
-  '-password -verificationCode -verificationCodeExpires -verificationCodeAttempts -resetPasswordOTP -resetPasswordOTPExpires -resetPasswordOTPAttempts -resetPasswordToken -resetPasswordExpires -expoPushTokens -knownDevices -chatLockPinHash';
+  '-password -verificationCode -verificationCodeExpires -verificationCodeAttempts -resetPasswordOTP -resetPasswordOTPExpires -resetPasswordOTPAttempts -resetPasswordToken -resetPasswordExpires -expoPushTokens -knownDevices -chatLockPinHash -chatLockPinVerifiedAt';
 
 export const sanitizeUserObject = (obj) => {
   const o = { ...obj };

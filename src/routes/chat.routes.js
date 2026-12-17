@@ -17,6 +17,7 @@ import {
   deleteBlobsByPaths,
   ensureAzureDelegationKey,
   isAzureBlobUploadEnabled,
+  isBlobPathOwnedBy,
   resolveStorageBlobPath,
   signBlobUrlIfReady,
   uploadBufferToAzureBlob,
@@ -44,8 +45,47 @@ const err = (res, status, error) => res.status(status).json({ error, message: er
 const PIN_RE = /^\d{4}$/;
 const MAX_STORED_MESSAGE_CHARS = 32_000;
 const PIN_LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+const PIN_UNLOCK_GRACE_MS = 15 * 60 * 1000;
 const PIN_MAX_FAILURES = 5;
 const pinFailureBuckets = new Map();
+
+function isSafeHttpOrRelativeUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (s.startsWith('/')) return !s.startsWith('//');
+  return /^https?:\/\//i.test(s);
+}
+
+function getSessionAllowedOwners(session, req = null) {
+  const owners = [];
+  if (session?.userId) owners.push(`user_${String(session.userId)}`);
+  if (session?.guestId) owners.push(String(session.guestId));
+  if (req) {
+    const { userId, guestId } = identity(req);
+    if (userId) owners.push(`user_${userId}`);
+    if (guestId) owners.push(guestId);
+  }
+  return Array.from(new Set(owners.filter(Boolean)));
+}
+
+async function hasRecentPinVerification(req) {
+  if (!req.user?.id) return false;
+  const u = await User.findById(req.user.id).select('+chatLockPinHash +chatLockPinVerifiedAt').lean();
+  if (!u?.chatLockPinHash) return true;
+  const verifiedAt = u.chatLockPinVerifiedAt ? new Date(u.chatLockPinVerifiedAt).getTime() : 0;
+  return verifiedAt > 0 && Date.now() - verifiedAt <= PIN_UNLOCK_GRACE_MS;
+}
+
+async function ensureUnlockedAccess(req, res, session) {
+  if (!session?.isLocked) return true;
+  if (await hasRecentPinVerification(req)) return true;
+  res.status(403).json({
+    code: 'CHAT_LOCKED',
+    error: 'This chat is locked. Please verify your 4-digit PIN first.',
+    message: 'This chat is locked. Please verify your 4-digit PIN first.',
+  });
+  return false;
+}
 
 function checkPinLockedOut(userId) {
   const key = String(userId || '');
@@ -332,6 +372,7 @@ async function persistSessionMedia(req, sessionId, { extractedDocs = [], uploade
 async function signSessionMediaUrls(sessionDoc) {
   if (!sessionDoc) return sessionDoc;
   const obj = typeof sessionDoc.toObject === 'function' ? sessionDoc.toObject() : { ...sessionDoc };
+  const allowedOwners = getSessionAllowedOwners(obj);
   await ensureAzureDelegationKey();
 
   if (Array.isArray(obj.messages)) {
@@ -341,7 +382,10 @@ async function signSessionMediaUrls(sessionDoc) {
         ...m,
         attachments: m.attachments.map((a) => {
           const blobPath = resolveStorageBlobPath(a?.storagePath, a?.url);
-          const signed = signBlobUrlIfReady(blobPath);
+          if (blobPath && !isBlobPathOwnedBy(blobPath, allowedOwners)) {
+            return { ...a, storagePath: '', url: '' };
+          }
+          const signed = blobPath ? signBlobUrlIfReady(blobPath) : null;
           return signed ? { ...a, url: signed, storagePath: a.storagePath || blobPath } : a;
         }),
       };
@@ -351,7 +395,8 @@ async function signSessionMediaUrls(sessionDoc) {
   if (Array.isArray(obj.sessionImages) && obj.sessionImages.length > 0) {
     obj.sessionImages = obj.sessionImages.map((img) => {
       const blobPath = resolveStorageBlobPath(img?.storagePath, '');
-      const signed = signBlobUrlIfReady(blobPath);
+      if (blobPath && !isBlobPathOwnedBy(blobPath, allowedOwners)) return { ...img, storagePath: '', url: '' };
+      const signed = blobPath ? signBlobUrlIfReady(blobPath) : null;
       return signed ? { ...img, url: signed } : img;
     });
   }
@@ -359,7 +404,8 @@ async function signSessionMediaUrls(sessionDoc) {
   if (Array.isArray(obj.sessionDocuments) && obj.sessionDocuments.length > 0) {
     obj.sessionDocuments = obj.sessionDocuments.map((doc) => {
       const blobPath = resolveStorageBlobPath(doc?.storagePath, '');
-      const signed = signBlobUrlIfReady(blobPath);
+      if (blobPath && !isBlobPathOwnedBy(blobPath, allowedOwners)) return { ...doc, storagePath: '', url: '' };
+      const signed = blobPath ? signBlobUrlIfReady(blobPath) : null;
       return signed ? { ...doc, url: signed } : doc;
     });
   }
@@ -375,6 +421,9 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     const b = req.body || {};
     const content = String(b.content ?? b.message ?? '').trim();
     if (!content) return err(res, 400, 'content is required');
+    if (content.length > MAX_STORED_MESSAGE_CHARS) {
+      return err(res, 413, 'Message content exceeds maximum allowed length.');
+    }
 
     activeSessionId = String(b.sessionId || '').trim();
     const displayContent = String(b.displayContent ?? b.content ?? b.message ?? '').trim() || content;
@@ -412,9 +461,12 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     const sessionCtx = await resolveSessionContext(req, activeSessionId, clientHistory);
 
     const existingForPersist = activeSessionId
-      ? await ChatSession.findOne({ sessionId: activeSessionId }).select('userId guestId title messages')
+      ? await ChatSession.findOne({ sessionId: activeSessionId }).select('userId guestId title messages isLocked')
       : null;
     const existingAuthorized = existingForPersist ? await authorize(req, existingForPersist) : true;
+    if (existingForPersist && existingAuthorized && !(await ensureUnlockedAccess(req, res, existingForPersist))) {
+      return;
+    }
     const canPersist = Boolean(activeSessionId && saveHistory && (userId || guestId) && existingAuthorized);
 
     if (canPersist) {
@@ -702,11 +754,28 @@ router.post('/lock-pin/setup', verifyToken, async (req, res, next) => {
   try {
     const pin = String(req.body?.pin ?? '').trim();
     const confirmPin = String(req.body?.confirmPin ?? '').trim();
+    const currentPin = String(req.body?.currentPin ?? '').trim();
     if (!PIN_RE.test(pin)) return err(res, 400, 'PIN must be exactly 4 digits.');
     if (pin !== confirmPin) return err(res, 400, 'PIN and confirm PIN do not match.');
+
+    const existingUser = await User.findById(req.user.id).select('+chatLockPinHash');
+    if (!existingUser) return err(res, 404, 'User account not found.');
+    if (existingUser.chatLockPinHash) {
+      if (
+        checkPinLockedOut(req.user.id) ||
+        !checkBurstLimit(`pin_verify:user:${req.user.id}`, 6, 60_000)
+      ) {
+        return err(res, 429, 'Too many incorrect PIN attempts. Please wait 15 minutes and try again.');
+      }
+      if (!PIN_RE.test(currentPin) || !(await bcrypt.compare(currentPin, existingUser.chatLockPinHash))) {
+        recordPinFailure(req.user.id);
+        return err(res, 401, 'Current 4-digit PIN is required to change your Chat Lock PIN.');
+      }
+      clearPinFailure(req.user.id);
+    }
+
     const hash = await bcrypt.hash(pin, await bcrypt.genSalt(10));
-    const u = await User.findByIdAndUpdate(req.user.id, { chatLockPinHash: hash });
-    if (!u) return err(res, 404, 'User account not found.');
+    await User.findByIdAndUpdate(req.user.id, { chatLockPinHash: hash, chatLockPinVerifiedAt: new Date() });
     res.json({ success: true, hasPin: true });
   } catch (e) {
     next(e);
@@ -730,6 +799,7 @@ router.post('/lock-pin/verify', verifyToken, async (req, res, next) => {
       return err(res, 401, 'Incorrect 4-digit PIN. Please try again.');
     }
     clearPinFailure(req.user.id);
+    await User.updateOne({ _id: req.user.id }, { $set: { chatLockPinVerifiedAt: new Date() } });
     res.json({ success: true, verified: true });
   } catch (e) {
     next(e);
@@ -743,7 +813,7 @@ router.get('/shared/:shareId', optionalVerifyToken, async (req, res, next) => {
   try {
     const shareId = req.params.shareId;
     const session = await ChatSession.findOne(shareLookup(shareId)).lean();
-    if (!session || !session.isShared) return err(res, 404, 'Shared chat session not found');
+    if (!session || !session.isShared || session.isLocked) return err(res, 404, 'Shared chat session not found');
 
     const wantsJson =
       req.query.format === 'json' ||
@@ -792,7 +862,7 @@ router.post('/shared/:shareId/continue', verifyToken, async (req, res, next) => 
   try {
     const shareId = req.params.shareId;
     const source = await ChatSession.findOne(shareLookup(shareId));
-    if (!source || !source.isShared) return err(res, 404, 'Shared chat session not found');
+    if (!source || !source.isShared || source.isLocked) return err(res, 404, 'Shared chat session not found');
     const userId = req.user.id;
     const canonical = source.shareId || shareId;
 
@@ -842,6 +912,9 @@ router.post('/:sessionId/share', optionalVerifyToken, async (req, res, next) => 
 
     if (session) {
       if (!(await authorize(req, session))) return err(res, 403, 'Access denied');
+      if (session.isLocked) {
+        return err(res, 403, 'This chat is locked. Unlock it with your 4-digit PIN before sharing.');
+      }
       if (!session.shareId) session.shareId = crypto.randomBytes(8).toString('hex');
       session.isShared = true;
       session.sharedAt = new Date();
@@ -894,6 +967,7 @@ router.get('/:sessionId', optionalVerifyToken, async (req, res, next) => {
     const { userId, guestId } = identity(req);
     if (!userId && !guestId) return err(res, 401, 'Unauthorized');
     if (!(await authorize(req, session))) return err(res, 403, 'Access denied');
+    if (!(await ensureUnlockedAccess(req, res, session))) return;
     const signed = await signSessionMediaUrls(session);
     if (
       signed.pendingStatus === 'processing' &&
@@ -934,29 +1008,52 @@ router.post('/:sessionId/message', optionalVerifyToken, async (req, res, next) =
 
     const existing = await ChatSession.findOne({ sessionId });
     if (existing && !(await authorize(req, existing))) return err(res, 403, 'Access denied');
+    if (existing && !(await ensureUnlockedAccess(req, res, existing))) return;
 
+    const allowedOwners = getSessionAllowedOwners(existing, req);
+    let sanitizedAttachments;
     if (Array.isArray(message.attachments)) {
       const ownerId = resolveMediaOwnerId(req);
+      sanitizedAttachments = [];
       for (const a of message.attachments) {
-        if (typeof a?.url === 'string' && a.url.startsWith('data:')) {
+        if (!a || typeof a !== 'object') continue;
+        const mimeType = String(a.mimeType || '').trim().slice(0, 120);
+        const type = a.type === 'image' || mimeType.startsWith('image/') ? 'image' : 'document';
+        const name = String(a.name || '').trim().slice(0, 200) || (type === 'image' ? 'Image' : 'Document');
+        let nextUrl = '';
+        let nextStoragePath = '';
+
+        if (typeof a.url === 'string' && a.url.startsWith('data:')) {
           const uploaded = await uploadChatAttachment(a.url, sessionId, {
             ownerId,
-            fileName: a.name || '',
+            fileName: name,
           });
-          a.url = uploaded.url;
-          if (uploaded.storagePath) a.storagePath = uploaded.storagePath;
+          nextUrl = uploaded.url || '';
+          nextStoragePath = uploaded.storagePath || '';
+        } else {
+          const candidatePath = resolveStorageBlobPath(a.storagePath, a.url);
+          if (candidatePath) {
+            // SECURITY: Reject cross-tenant storagePaths/Azure URLs so attackers cannot sign or delete other users' blobs
+            if (isBlobPathOwnedBy(candidatePath, allowedOwners)) {
+              nextStoragePath = `${env.AZURE_STORAGE_CONTAINER_NAME}/${candidatePath}`;
+              nextUrl = typeof a.url === 'string' && isSafeHttpOrRelativeUrl(a.url) ? a.url : '';
+            }
+          } else if (typeof a.url === 'string' && isSafeHttpOrRelativeUrl(a.url)) {
+            nextUrl = a.url;
+          }
         }
+        sanitizedAttachments.push({ type, name, mimeType, url: nextUrl, storagePath: nextStoragePath });
       }
     }
 
     const msg = {
       id: message.id,
       role: message.role,
-      content: message.content,
+      content: safeContent,
       timestamp: message.timestamp || Date.now(),
-      attachments: message.attachments,
-      imageUrl: message.imageUrl,
-      videoUrl: message.videoUrl,
+      attachments: sanitizedAttachments,
+      imageUrl: isSafeHttpOrRelativeUrl(message.imageUrl) ? message.imageUrl : undefined,
+      videoUrl: isSafeHttpOrRelativeUrl(message.videoUrl) ? message.videoUrl : undefined,
     };
 
     if (existing && isDuplicateMessage(existing.messages, msg)) {
@@ -993,6 +1090,7 @@ router.delete('/:sessionId/message/:messageId', optionalVerifyToken, async (req,
     const { userId, guestId } = identity(req);
     if (!userId && !guestId) return err(res, 401, 'Unauthorized');
     if (!(await authorize(req, session))) return err(res, 403, 'Access denied');
+    if (!(await ensureUnlockedAccess(req, res, session))) return;
 
     const idx = session.messages.findIndex((m) => m.id === req.params.messageId);
     if (idx === -1) return err(res, 404, 'Message not found');
@@ -1110,7 +1208,8 @@ router.delete('/:sessionId', optionalVerifyToken, async (req, res, next) => {
     await ChatSession.deleteOne({ _id: session._id });
     if (req.user) await User.findByIdAndUpdate(req.user.id, { $pull: { chatSessions: session._id } });
     if (blobPaths.length > 0) {
-      void deleteBlobsByPaths(blobPaths).catch((errDel) => {
+      const allowedOwners = getSessionAllowedOwners(session, req);
+      void deleteBlobsByPaths(blobPaths, { allowedOwners }).catch((errDel) => {
         console.warn('[chat.delete] blob cleanup warning:', errDel?.message || errDel);
       });
     }

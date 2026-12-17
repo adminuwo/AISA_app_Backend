@@ -3,14 +3,18 @@ import {
   sendLoginAlertEmail,
   sendNewDeviceAlertEmail,
 } from '../services/email.service.js';
+import { getClientIp } from '../services/usage.service.js';
 
 const MAX_DEVICES = 20;
+const REVOKED_RETENTION_MS = 8 * 24 * 60 * 60 * 1000; // > 7d JWT TTL so revoked tokens can never be resurrected by eviction
 
-export function extractDeviceInfo(req) {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const ip = (fwd || req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '') || 'Unavailable';
+export function extractDeviceInfo(req, { forcedFingerprint = '' } = {}) {
+  // SECURITY: Always derive client IP from Express trusted req.ip (never spoofable raw X-Forwarded-For[0])
+  const ip = getClientIp(req) || 'Unavailable';
   const ua = String(req.headers['user-agent'] || '');
-  const explicit = String(req.headers['x-device-fingerprint'] || '').trim();
+  const explicitHeader = String(req.headers['x-device-fingerprint'] || '').trim().slice(0, 128);
+  const pinned = String(forcedFingerprint || '').trim().slice(0, 128);
+  const explicit = pinned || explicitHeader;
   const fingerprint =
     explicit || 'ua-' + crypto.createHash('sha1').update(`${ua}|${ip}`).digest('hex').slice(0, 16);
 
@@ -32,18 +36,43 @@ export function extractDeviceInfo(req) {
   return { ip, fingerprint, hasExplicitFingerprint: Boolean(explicit), deviceLabel, timestamp };
 }
 
+function pruneKnownDevices(user) {
+  const now = Date.now();
+  // First remove expired revoked tombstones (older than JWT max TTL)
+  user.knownDevices = user.knownDevices.filter((d) => {
+    if (d.isActive !== false) return true;
+    const revokedAt = new Date(d.loggedOutAt || d.lastSeen || 0).getTime();
+    return revokedAt > 0 && now - revokedAt < REVOKED_RETENTION_MS;
+  });
+
+  // Cap active devices to MAX_DEVICES without evicting recent revoked tombstones
+  let activeCount = user.knownDevices.filter((d) => d.isActive !== false).length;
+  while (activeCount > MAX_DEVICES) {
+    const oldestActiveIdx = user.knownDevices.findIndex((d) => d.isActive !== false);
+    if (oldestActiveIdx === -1) break;
+    user.knownDevices.splice(oldestActiveIdx, 1);
+    activeCount -= 1;
+  }
+}
+
 /** Upserts the device on the user doc (does not save). Returns whether it was new. */
-function upsertDevice(user, info) {
+function upsertDevice(user, info, { allowReactivate = true, allowInsert = true } = {}) {
   const now = new Date();
   const existing = user.knownDevices.find((d) => d.fingerprint === info.fingerprint);
   if (existing) {
+    if (existing.isActive === false && !allowReactivate) {
+      return false;
+    }
     existing.lastSeen = now;
     existing.label = info.deviceLabel;
     existing.ip = info.ip;
-    existing.isActive = true;
-    existing.loggedOutAt = undefined;
+    if (allowReactivate) {
+      existing.isActive = true;
+      existing.loggedOutAt = undefined;
+    }
     return false;
   }
+  if (!allowInsert) return false;
   user.knownDevices.push({
     fingerprint: info.fingerprint,
     label: info.deviceLabel,
@@ -52,7 +81,7 @@ function upsertDevice(user, info) {
     lastSeen: now,
     isActive: true,
   });
-  while (user.knownDevices.length > MAX_DEVICES) user.knownDevices.shift();
+  pruneKnownDevices(user);
   return true;
 }
 
@@ -65,7 +94,7 @@ export async function recordDeviceAndNotify(user, req, { isSignup = false, onlyI
     return info;
   }
 
-  upsertDevice(user, info);
+  upsertDevice(user, info, { allowReactivate: true, allowInsert: true });
   user.markModified('knownDevices');
   await user.save();
 
@@ -81,8 +110,15 @@ export async function recordDeviceAndNotify(user, req, { isSignup = false, onlyI
 }
 
 export async function touchActiveDevice(user, req) {
-  const info = extractDeviceInfo(req);
-  upsertDevice(user, info);
+  // SECURITY: Pin authenticated session refreshes to the signed JWT fingerprint so headers cannot re-activate or flood devices
+  const pinnedFp = String(req.authTokenFp || '').trim();
+  const info = extractDeviceInfo(req, { forcedFingerprint: pinnedFp });
+  const existing = user.knownDevices.find((d) => d.fingerprint === info.fingerprint);
+  if (existing && existing.isActive === false) {
+    return info;
+  }
+  const allowInsert = !pinnedFp || user.knownDevices.length === 0;
+  upsertDevice(user, info, { allowReactivate: false, allowInsert });
   user.markModified('knownDevices');
   await user.save();
   return info;

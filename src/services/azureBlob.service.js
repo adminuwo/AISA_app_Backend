@@ -160,8 +160,33 @@ export function isAzureBlobUploadEnabled() {
   );
 }
 
+export function sanitizeBlobOwnerSegment(ownerId = 'anon') {
+  return String(ownerId || 'anon').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'anon';
+}
+
+/**
+ * Checks whether a storagePath or Azure URL strictly belongs to one of the allowed owner prefixes
+ * under `chat-media/<safeOwner>/...` (blocks cross-tenant SAS signing, reads, and deletions).
+ */
+export function isBlobPathOwnedBy(storagePathOrUrl, allowedOwners = []) {
+  const owners = (Array.isArray(allowedOwners) ? allowedOwners : [allowedOwners])
+    .map((o) => String(o || '').trim())
+    .filter(Boolean);
+  if (owners.length === 0) return false;
+
+  const blobPath = resolveStorageBlobPath(storagePathOrUrl, storagePathOrUrl);
+  if (!blobPath || blobPath.includes('..') || blobPath.includes('\\') || blobPath.includes('\0')) {
+    return false;
+  }
+
+  return owners.some((ownerId) => {
+    const safeOwner = sanitizeBlobOwnerSegment(ownerId);
+    return blobPath.startsWith(`chat-media/${safeOwner}/`);
+  });
+}
+
 export function buildChatMediaBlobPath({ ownerId = 'anon', sessionId = 'session', fileName = '', mimeType = '' } = {}) {
-  const safeOwner = (String(ownerId || 'anon').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)) || 'anon';
+  const safeOwner = sanitizeBlobOwnerSegment(ownerId);
   const safeSession = (String(sessionId || 'session').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)) || 'session';
   const baseOnly = String(fileName || '').split(/[\\/]/).pop() || '';
   let safeName = baseOnly.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 64);
@@ -248,16 +273,20 @@ export async function downloadBlobAsBuffer(storagePathOrBlobPath, { maxBytes = 1
   }
 }
 
-export async function deleteBlobsByPaths(storagePaths = []) {
+export async function deleteBlobsByPaths(storagePaths = [], { allowedOwners = null } = {}) {
   if (!isAzureBlobUploadEnabled() || !Array.isArray(storagePaths) || storagePaths.length === 0) return 0;
 
+  const enforceOwners = Array.isArray(allowedOwners);
   const uniquePaths = new Set();
   for (const raw of storagePaths) {
     const blobPath = resolveStorageBlobPath(raw, raw);
-    // Strict safety guard: only allow deleting chat-media blobs (never agent avatars)
-    if (blobPath && blobPath.startsWith('chat-media/')) {
-      uniquePaths.add(blobPath);
+    if (!blobPath || blobPath.includes('..') || blobPath.includes('\\') || blobPath.includes('\0')) {
+      continue;
     }
+    // Strict safety guard: only allow deleting chat-media blobs (never agent avatars)
+    if (!blobPath.startsWith('chat-media/')) continue;
+    if (enforceOwners && !isBlobPathOwnedBy(blobPath, allowedOwners)) continue;
+    uniquePaths.add(blobPath);
   }
   if (uniquePaths.size === 0) return 0;
 

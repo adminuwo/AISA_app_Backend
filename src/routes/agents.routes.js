@@ -14,6 +14,19 @@ const ADMIN_EMAILS = [process.env.ADMIN_EMAIL, ...(process.env.ADMIN_EMAILS || '
   .map((e) => e?.trim().toLowerCase())
   .filter(Boolean);
 const isAdmin = (user) => user?.role === 'admin' || ADMIN_EMAILS.includes(String(user?.email || '').toLowerCase());
+const isAgentPubliclyVisible = (agent) => {
+  if (!agent || agent.isDeleted) return false;
+  if (agent.visibility === 'private') return false;
+  const review = String(agent.reviewStatus || '').trim().toLowerCase();
+  if (review && review !== 'approved') return false;
+  return true;
+};
+const canAccessAgent = (agent, user) => {
+  if (!agent || agent.isDeleted) return false;
+  if (isAgentPubliclyVisible(agent)) return true;
+  if (!user) return false;
+  return isAdmin(user) || (agent.owner && String(agent.owner) === String(user.id));
+};
 
 const OUR_PRODUCTS =
   /aieducation|ai education|ai ads|ai legal|uwo connect|aisa|aischool|ai school|ai-ap-s|ai-legal|uwo-connect/i;
@@ -172,7 +185,7 @@ router.post('/buy/:id', verifyToken, async (req, res) => {
       Agent.findOne({ _id: req.params.id, isDeleted: { $ne: true } }),
     ]);
     if (!user) return err(res, 404, 'User Not Found');
-    if (!agent) return err(res, 404, 'Agent not found');
+    if (!agent || !canAccessAgent(agent, req.user)) return err(res, 404, 'Agent not found');
 
     const cleanUser = () => sanitizeUserObject(user.toObject());
     if (user.agents.some((a) => String(a) === String(agent._id))) {
@@ -222,13 +235,17 @@ router.post('/buy/:id', verifyToken, async (req, res) => {
 router.get('/:id/details', verifyToken, async (req, res) => {
   try {
     if (!isValidId(req.params.id)) return err(res, 404, 'Agent not found');
-    const agent = await Agent.findById(req.params.id).lean();
-    if (!agent) return err(res, 404, 'Agent not found');
-    const buyers = await Transaction.distinct('buyerId', { agentId: agent._id });
+    const agent = await Agent.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).lean();
+    if (!agent || !canAccessAgent(agent, req.user)) return err(res, 404, 'Agent not found');
+
+    const isOwnerOrAdmin = isAdmin(req.user) || (agent.owner && String(agent.owner) === String(req.user.id));
+    const totalUsers = isOwnerOrAdmin
+      ? (await Transaction.distinct('buyerId', { agentId: agent._id })).length
+      : 0;
     res.json({
       agent: await normalizeAgentWithSas(agent),
       usage: {
-        totalUsers: buyers.length,
+        totalUsers,
         planBreakdown: [
           { name: 'Free', users: 0 },
           { name: 'Basic', users: 0 },
@@ -247,7 +264,7 @@ router.get('/:id', async (req, res) => {
   try {
     if (!isValidId(req.params.id)) return err(res, 404, 'Agent not found');
     const agent = await Agent.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).lean();
-    if (!agent) return err(res, 404, 'Agent not found');
+    if (!agent || !isAgentPubliclyVisible(agent)) return err(res, 404, 'Agent not found');
     res.json(await normalizeAgentWithSas(agent));
   } catch {
     err(res, 404, 'Agent not found');

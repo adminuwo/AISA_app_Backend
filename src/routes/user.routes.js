@@ -108,10 +108,12 @@ router.delete('/me', async (req, res) => {
 
     // Collect all user chat media blob paths before deleting MongoDB sessions
     const sessions = await ChatSession.find({ userId: user._id })
-      .select('sessionImages sessionDocuments messages.attachments')
+      .select('guestId sessionImages sessionDocuments messages.attachments')
       .lean();
+    const allowedOwners = new Set([`user_${String(user._id)}`]);
     const blobPaths = [];
     for (const s of sessions) {
+      if (s?.guestId) allowedOwners.add(String(s.guestId));
       for (const img of s.sessionImages || []) {
         if (img?.storagePath) blobPaths.push(img.storagePath);
       }
@@ -131,7 +133,7 @@ router.delete('/me', async (req, res) => {
       Reminder.deleteMany({ userId: user._id }),
       PersonalTask.deleteMany({ user: user._id }),
       blobPaths.length > 0
-        ? deleteBlobsByPaths(blobPaths).catch((blobErr) => {
+        ? deleteBlobsByPaths(blobPaths, { allowedOwners: [...allowedOwners] }).catch((blobErr) => {
             console.warn('[user.delete] Azure blob cleanup warning:', blobErr?.message || blobErr);
           })
         : Promise.resolve(),

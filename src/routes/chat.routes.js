@@ -127,7 +127,59 @@ async function resolveSessionContext(req, sessionId, clientHistory) {
 
 const MAX_SESSION_DOCUMENTS = 5;
 const MAX_SESSION_IMAGES = 5;
+const PENDING_STALE_MS = 180_000;
+const DUPLICATE_WINDOW_MS = 120_000;
 const toMediaArray = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+
+function normalizeChatRole(role) {
+  return role === 'assistant' || role === 'model' ? 'assistant' : 'user';
+}
+
+function isDuplicateMessage(existingMessages, incoming) {
+  if (!Array.isArray(existingMessages) || existingMessages.length === 0 || !incoming) return false;
+  const inId = String(incoming.id || '').trim();
+  if (inId && existingMessages.some((m) => String(m?.id || '').trim() === inId)) {
+    return true;
+  }
+  const inRole = normalizeChatRole(incoming.role);
+  const inContent = String(incoming.content || '').trim();
+  const inTs = Number(incoming.timestamp) || Date.now();
+  const last = existingMessages[existingMessages.length - 1];
+  if (!last || !inContent) return false;
+  if (normalizeChatRole(last.role) !== inRole) return false;
+  if (String(last.content || '').trim() !== inContent) return false;
+  const lastTs = Number(last.timestamp) || 0;
+  return !lastTs || Math.abs(inTs - lastTs) <= DUPLICATE_WINDOW_MS;
+}
+
+function buildIncomingAttachmentsMeta(rawMeta, images, documents) {
+  if (Array.isArray(rawMeta) && rawMeta.length > 0) {
+    return rawMeta
+      .map((item) => {
+        const mimeType = String(item?.mimeType || '').trim();
+        const type =
+          item?.type === 'image' || mimeType.startsWith('image/') ? 'image' : 'document';
+        const name = String(item?.name || '').trim() || (type === 'image' ? 'Image' : 'Document');
+        return { type, name, mimeType, url: '', storagePath: '' };
+      })
+      .slice(0, 6);
+  }
+  const out = [];
+  for (const img of toMediaArray(images)) {
+    if (!img) continue;
+    const mimeType = String(img.mimeType || 'image/jpeg').trim();
+    const ext = mimeType.split('/')[1]?.split('+')[0] || 'jpg';
+    const name = String(img.name || `image_${out.length + 1}.${ext}`).trim();
+    out.push({ type: 'image', name, mimeType, url: '', storagePath: '' });
+  }
+  for (const doc of toMediaArray(documents)) {
+    if (!doc) continue;
+    const mimeType = String(doc.mimeType || 'application/octet-stream').trim();
+    const name = String(doc.name || `document_${out.length + 1}`).trim();
+    out.push({ type: 'document', name, mimeType, url: '', storagePath: '' });
+  }
+  return out.slice(0, 6);
+}
 
 function resolveMediaOwnerId(req) {
   const { userId, guestId } = identity(req);
@@ -285,10 +337,22 @@ async function signSessionMediaUrls(sessionDoc) {
 
 /* ============================ POST /api/chat ============================ */
 router.post('/', optionalVerifyToken, async (req, res, next) => {
+  let activeSessionId = '';
+  let markedPending = false;
   try {
     const b = req.body || {};
     const content = String(b.content ?? b.message ?? '').trim();
     if (!content) return err(res, 400, 'content is required');
+
+    activeSessionId = String(b.sessionId || '').trim();
+    const displayContent = String(b.displayContent ?? b.content ?? b.message ?? '').trim() || content;
+    const userMessageId =
+      String(b.userMessageId || '').trim() ||
+      `u_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const assistantMessageId =
+      String(b.assistantMessageId || '').trim() ||
+      `a_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const saveHistory = b.saveHistory !== false && req.user?.personalizations?.saveHistory !== false;
 
     const images = b.image ?? b.images;
     const documents = b.document ?? b.documents;
@@ -296,6 +360,7 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     const docCount = Array.isArray(documents) ? documents.length : documents ? 1 : 0;
     const fileCount = imageCount + docCount;
     const hasFiles = fileCount > 0;
+    const attachmentsMeta = buildIncomingAttachmentsMeta(b.attachmentsMeta, images, documents);
 
     // Enforce plan & guest limits (daily FUP, monthly uploads, max 2 files/msg, dual IP+FP guest cap)
     const quota = await checkChatAndMediaQuota(req, { imageCount, docCount });
@@ -309,14 +374,60 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
 
     const detectedLanguage = detectLanguage(content);
     const clientHistory = Array.isArray(b.history) ? b.history : [];
-    let [sessionCtx, extractedDocs, mediaUploadResult, pastChatsContext, realtimeResult] = await Promise.all([
-      resolveSessionContext(req, b.sessionId, clientHistory),
+    const { userId, guestId } = identity(req);
+
+    // Resolve prior conversation context BEFORE persisting the new user message so history doesn't duplicate it
+    const sessionCtx = await resolveSessionContext(req, activeSessionId, clientHistory);
+
+    const existingForPersist = activeSessionId
+      ? await ChatSession.findOne({ sessionId: activeSessionId }).select('userId guestId title messages')
+      : null;
+    const existingAuthorized = existingForPersist ? await authorize(req, existingForPersist) : true;
+    const canPersist = Boolean(activeSessionId && saveHistory && (userId || guestId) && existingAuthorized);
+
+    if (canPersist) {
+      const now = Date.now();
+      const userMsgDoc = {
+        id: userMessageId,
+        role: 'user',
+        content: displayContent,
+        timestamp: now,
+        ...(attachmentsMeta.length ? { attachments: attachmentsMeta } : {}),
+      };
+      const $set = {
+        lastModified: now,
+        pendingStatus: 'processing',
+        pendingMessageId: assistantMessageId,
+        pendingStartedAt: now,
+      };
+      if (!existingForPersist || !existingForPersist.title || existingForPersist.title === 'New Chat') {
+        $set.title = displayContent.slice(0, 42) || 'New Chat';
+      }
+      if (userId) $set.userId = userId;
+      else $set.guestId = guestId;
+
+      const updateQuery = isDuplicateMessage(existingForPersist?.messages, userMsgDoc)
+        ? { $set }
+        : { $set, $push: { messages: userMsgDoc } };
+
+      const persisted = await ChatSession.findOneAndUpdate(
+        { sessionId: activeSessionId },
+        updateQuery,
+        { new: true, upsert: true, runValidators: true }
+      );
+      markedPending = true;
+      if (userId && persisted?._id) {
+        await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: persisted._id } });
+      }
+    }
+
+    let [extractedDocs, mediaUploadResult, pastChatsContext, realtimeResult] = await Promise.all([
       extractDocuments(documents),
-      hasFiles && b.sessionId
-        ? uploadIncomingMediaToAzure(req, b.sessionId, { images, documents })
+      hasFiles && activeSessionId
+        ? uploadIncomingMediaToAzure(req, activeSessionId, { images, documents })
         : Promise.resolve({ uploadedImages: [], uploadedDocsByName: new Map() }),
       req.user && quota.eff?.pastChatsEnabled
-        ? findRelevantPastChatsContext(req.user, b.sessionId, content)
+        ? findRelevantPastChatsContext(req.user, activeSessionId, content)
         : Promise.resolve(''),
       fetchRealtimeContext({
         message: content,
@@ -357,8 +468,8 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
 
     // Persist uploaded docs & images to MongoDB concurrently with OpenAI inference
     const persistMediaPromise =
-      b.sessionId && (extractedDocs.length > 0 || uploadedImages.length > 0)
-        ? persistSessionMedia(req, b.sessionId, {
+      activeSessionId && (extractedDocs.length > 0 || uploadedImages.length > 0)
+        ? persistSessionMedia(req, activeSessionId, {
             extractedDocs,
             uploadedDocsByName,
             uploadedImages,
@@ -409,6 +520,74 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
       persistMediaPromise,
     ]);
 
+    const finalReply = postProcessReply(reply);
+    const detectedMode = hasFiles || hydratedSessionImages.length > 0 ? 'FILE_ANALYSIS' : 'NORMAL_CHAT';
+
+    if (canPersist) {
+      try {
+        const doneAt = Date.now();
+        const assistantMsgDoc = {
+          id: assistantMessageId,
+          role: 'assistant',
+          content: finalReply,
+          timestamp: doneAt,
+        };
+        const latestSession = await ChatSession.findOne({ sessionId: activeSessionId }).select('messages');
+        const currentMessages = Array.isArray(latestSession?.messages) ? latestSession.messages : [];
+        const hasAssistantDup = isDuplicateMessage(currentMessages, assistantMsgDoc);
+
+        const $setDone = {
+          pendingStatus: 'idle',
+          pendingMessageId: '',
+          pendingStartedAt: 0,
+          lastModified: doneAt,
+          detectedMode,
+        };
+
+        const doneUpdate = hasAssistantDup
+          ? { $set: $setDone }
+          : { $set: $setDone, $push: { messages: assistantMsgDoc } };
+
+        await ChatSession.updateOne({ sessionId: activeSessionId }, doneUpdate);
+        markedPending = false;
+
+        // Best-effort attach uploaded Azure storagePaths onto saved user message attachments in a separate update (Mongo forbids $set messages.* + $push messages in one op)
+        if (uploadedImages.length > 0 || uploadedDocsByName.size > 0) {
+          const userMsgIdx = currentMessages.findIndex((m) => String(m?.id || '') === userMessageId);
+          if (userMsgIdx >= 0 && Array.isArray(currentMessages[userMsgIdx]?.attachments)) {
+            let imgCursor = 0;
+            let changed = false;
+            const enriched = currentMessages[userMsgIdx].attachments.map((att) => {
+              const obj = typeof att?.toObject === 'function' ? att.toObject() : { ...att };
+              if (obj.storagePath) return obj;
+              if (obj.type === 'image' && uploadedImages[imgCursor]?.storagePath) {
+                const sp = uploadedImages[imgCursor].storagePath;
+                imgCursor += 1;
+                changed = true;
+                return { ...obj, storagePath: sp };
+              }
+              const docMatch = uploadedDocsByName.get(obj.name);
+              if (docMatch?.storagePath) {
+                changed = true;
+                return { ...obj, storagePath: docMatch.storagePath };
+              }
+              return obj;
+            });
+            if (changed) {
+              await ChatSession.updateOne(
+                { sessionId: activeSessionId, [`messages.${userMsgIdx}.id`]: userMessageId },
+                { $set: { [`messages.${userMsgIdx}.attachments`]: enriched } }
+              ).catch(() => {});
+            }
+          }
+        }
+
+        void refreshSessionSummary(activeSessionId);
+      } catch (persistErr) {
+        console.warn('[chat.persist] failed to persist completed reply:', persistErr?.message || persistErr);
+      }
+    }
+
     await recordChatAndMediaUsage(req, { fileCount }).catch((usageErr) => {
       console.warn('[chat.usage] failed to record usage:', usageErr?.message || usageErr);
     });
@@ -422,30 +601,43 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
       ...[...uploadedDocsByName.values()].map((d) => d.storagePath).filter(Boolean),
     ];
 
-    res.json({
-      reply: postProcessReply(reply),
-      detectedMode: hasFiles || hydratedSessionImages.length > 0 ? 'FILE_ANALYSIS' : 'NORMAL_CHAT',
-      language: detectedLanguage,
-      ...(realtimeResult.used
-        ? {
-            realtime: {
-              used: true,
-              category: realtimeResult.category,
-              sources: realtimeResult.sources,
-              fetchedAt: realtimeResult.fetchedAt,
-            },
-          }
-        : {}),
-      ...(uploadedStoragePaths.length
-        ? {
-            uploadedMedia: {
-              count: uploadedStoragePaths.length,
-              storagePaths: uploadedStoragePaths,
-            },
-          }
-        : {}),
-    });
+    if (!res.headersSent && !res.writableEnded) {
+      res.json({
+        reply: finalReply,
+        sessionId: activeSessionId || undefined,
+        messageId: assistantMessageId,
+        userMessageId,
+        persisted: canPersist,
+        detectedMode,
+        language: detectedLanguage,
+        ...(realtimeResult.used
+          ? {
+              realtime: {
+                used: true,
+                category: realtimeResult.category,
+                sources: realtimeResult.sources,
+                fetchedAt: realtimeResult.fetchedAt,
+              },
+            }
+          : {}),
+        ...(uploadedStoragePaths.length
+          ? {
+              uploadedMedia: {
+                count: uploadedStoragePaths.length,
+                storagePaths: uploadedStoragePaths,
+              },
+            }
+          : {}),
+      });
+    }
   } catch (e) {
+    if (markedPending && activeSessionId) {
+      await ChatSession.updateOne(
+        { sessionId: activeSessionId },
+        { $set: { pendingStatus: 'failed', pendingMessageId: '', pendingStartedAt: 0 } }
+      ).catch(() => {});
+    }
+    if (res.headersSent || res.writableEnded) return;
     if (e.statusCode) {
       return res.status(e.statusCode).json({ error: e.message, message: e.message, ...(e.details ? { details: e.details } : {}) });
     }
@@ -661,7 +853,20 @@ router.get('/:sessionId', optionalVerifyToken, async (req, res, next) => {
     const { userId, guestId } = identity(req);
     if (!userId && !guestId) return err(res, 401, 'Unauthorized');
     if (!(await authorize(req, session))) return err(res, 403, 'Access denied');
-    res.json(await signSessionMediaUrls(session));
+    const signed = await signSessionMediaUrls(session);
+    if (
+      signed.pendingStatus === 'processing' &&
+      Date.now() - (Number(signed.pendingStartedAt) || 0) > PENDING_STALE_MS
+    ) {
+      signed.pendingStatus = 'failed';
+      signed.pendingMessageId = '';
+      signed.pendingStartedAt = 0;
+      void ChatSession.updateOne(
+        { _id: session._id, pendingStatus: 'processing' },
+        { $set: { pendingStatus: 'failed', pendingMessageId: '', pendingStartedAt: 0 } }
+      ).catch(() => {});
+    }
+    res.json(signed);
   } catch (e) {
     next(e);
   }
@@ -702,6 +907,10 @@ router.post('/:sessionId/message', optionalVerifyToken, async (req, res, next) =
       imageUrl: message.imageUrl,
       videoUrl: message.videoUrl,
     };
+
+    if (existing && isDuplicateMessage(existing.messages, msg)) {
+      return res.json(existing);
+    }
 
     const $set = { lastModified: Date.now() };
     if (title && (!existing || !existing.title || existing.title === 'New Chat')) {

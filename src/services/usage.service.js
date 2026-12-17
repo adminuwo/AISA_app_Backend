@@ -232,12 +232,17 @@ export async function checkChatAndMediaQuota(req, { imageCount = 0, docCount = 0
 export async function checkVoiceQuota(req, { estimatedSeconds = 10, voiceId = '', isPreview = false } = {}) {
   if (isPreview) {
     const ip = getClientIp(req);
-    if (!checkBurstLimit(`tts_preview:${req.user?.id || ip}`, 15)) {
+    const actor = req.user?.id ? `user:${req.user.id}` : `ip:${ip}`;
+    // Allow auditioning all 10 voices smoothly while preventing infinite free Azure TTS abuse
+    if (
+      !checkBurstLimit(`tts_preview_min:${actor}`, 12, 60_000) ||
+      !checkBurstLimit(`tts_preview_hr:${actor}`, 25, 60 * 60_000)
+    ) {
       return {
         ok: false,
         status: 429,
         code: 'RATE_LIMIT_EXCEEDED',
-        message: 'Too many voice preview requests. Please wait a few seconds.',
+        message: 'Too many voice preview requests. Please wait before previewing more voices.',
       };
     }
     return { ok: true, planId: req.user ? resolveEffectivePlanId(req.user) : 'free', isPreview: true };
@@ -266,7 +271,7 @@ export async function checkVoiceQuota(req, { estimatedSeconds = 10, voiceId = ''
     };
   }
 
-  if (eff.voiceSecondsRemaining <= 0) {
+  if (eff.voiceSecondsRemaining <= 0 || (estimatedSeconds > 30 && estimatedSeconds > eff.voiceSecondsRemaining + 20)) {
     return {
       ok: false,
       status: 403,

@@ -425,11 +425,18 @@ router.delete('/notifications', async (req, res) => {
 router.post('/push-token', async (req, res) => {
   try {
     const token = String(req.body?.token || '').trim();
-    if (!token) return res.status(400).json({ error: 'Push token is required', message: 'Push token is required' });
-    await User.findByIdAndUpdate(req.user.id, { $addToSet: { expoPushTokens: token } });
+    if (!token || token.length > 256 || /\s/.test(token)) {
+      return res.status(400).json({ error: 'Valid push token is required', message: 'Valid push token is required' });
+    }
+    const user = await User.findById(req.user.id).select('expoPushTokens');
+    if (!user) return res.status(404).json({ error: 'User not found', message: 'User not found' });
+    const nextTokens = [...new Set([...(user.expoPushTokens || []).filter((t) => t !== token), token])].slice(-10);
+    user.expoPushTokens = nextTokens;
+    await user.save();
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message, message: err.message });
+    console.error('[user.push-token.post]', err);
+    res.status(500).json({ error: 'Failed to save push token', message: 'Failed to save push token' });
   }
 });
 

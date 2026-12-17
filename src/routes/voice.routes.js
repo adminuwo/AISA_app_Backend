@@ -39,6 +39,28 @@ const VOICE_CONVERSATION_PROMPT =
   'Keep replies super crisp, warm, and natural: strictly 1-2 short spoken sentences (under 35 words) unless the user explicitly asks for a detailed explanation. ' +
   'Never output markdown formatting (no **, #, bullet lists, tables, code fences, or URLs) and NEVER output <aisa_clarify> blocks.';
 
+const MAX_TTS_TEXT_CHARS = 4000;
+const MAX_VOICE_TRANSCRIPT_CHARS = 4000;
+const PIN_UNLOCK_GRACE_MS = 15 * 60 * 1000;
+
+async function isVoiceSessionUnlockedForUser(req, session) {
+  if (!session?.isLocked) return true;
+  if (!req.user?.id) return false;
+  const u = await User.findById(req.user.id).select('+chatLockPinHash +chatLockPinVerifiedAt').lean();
+  if (!u?.chatLockPinHash) return true;
+  const verifiedAt = u.chatLockPinVerifiedAt ? new Date(u.chatLockPinVerifiedAt).getTime() : 0;
+  return verifiedAt > 0 && Date.now() - verifiedAt <= PIN_UNLOCK_GRACE_MS;
+}
+
+function isVoiceSessionOwnedByCaller(session, { userId, guestId }) {
+  if (!session) return true;
+  if (userId) {
+    if (session.userId) return String(session.userId) === String(userId);
+    return Boolean(!session.guestId || session.guestId === guestId);
+  }
+  return Boolean(guestId && !session.userId && session.guestId === guestId);
+}
+
 function getVoiceIdentity(req) {
   const fp = String(req.headers['x-device-fingerprint'] || '').trim();
   const guestId = fp ? `guest_${fp}` : null;
@@ -50,15 +72,14 @@ async function resolveVoiceSessionContext(req, sessionId, clientHistory) {
   if (!sessionId) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
 
   const session = await ChatSession.findOne({ sessionId }).select(
-    'userId guestId messages summary summarizedCount sessionDocuments sessionImages'
+    'userId guestId isLocked messages summary summarizedCount sessionDocuments sessionImages'
   );
   if (!session) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
 
-  const { userId, guestId } = getVoiceIdentity(req);
-  const allowed = userId
-    ? (session.userId ? String(session.userId) === userId : Boolean(!session.guestId || session.guestId === guestId))
-    : (guestId && !session.userId && session.guestId === guestId);
-  if (!allowed) return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
+  const caller = getVoiceIdentity(req);
+  if (!isVoiceSessionOwnedByCaller(session, caller) || !(await isVoiceSessionUnlockedForUser(req, session))) {
+    return { history: fallback, summary: '', sessionDocuments: [], sessionImages: [] };
+  }
 
   const sessionDocuments = Array.isArray(session.sessionDocuments) ? session.sessionDocuments : [];
   const sessionImages = Array.isArray(session.sessionImages) ? session.sessionImages : [];
@@ -164,6 +185,12 @@ router.post('/synthesize', verifyToken, async (req, res, next) => {
     if (!text) {
       return res.status(400).json({ error: 'text is required', message: 'text is required' });
     }
+    if (text.length > MAX_TTS_TEXT_CHARS) {
+      return res.status(413).json({
+        error: `Text is too long for speech synthesis (max ${MAX_TTS_TEXT_CHARS} characters).`,
+        message: `Text is too long for speech synthesis (max ${MAX_TTS_TEXT_CHARS} characters).`,
+      });
+    }
 
     const isPreview = Boolean(b.preview) && text.length <= 140;
     const requestedVoiceId = String(
@@ -236,6 +263,12 @@ router.post('/converse', verifyToken, async (req, res, next) => {
 
     if (!transcript && !hasAudio) {
       return res.json({ empty: true, transcript: '', reply: '' });
+    }
+    if (transcript.length > MAX_VOICE_TRANSCRIPT_CHARS) {
+      return res.status(413).json({
+        error: `Voice message is too long (max ${MAX_VOICE_TRANSCRIPT_CHARS} characters).`,
+        message: `Voice message is too long (max ${MAX_VOICE_TRANSCRIPT_CHARS} characters).`,
+      });
     }
 
     // Enforce both daily chat FUP + monthly Voice Pool quotas BEFORE any paid Whisper/LLM/TTS calls
@@ -423,7 +456,17 @@ router.post('/converse', verifyToken, async (req, res, next) => {
         await recordVoiceUsage(req, { secondsUsed: spokenSeconds, countAsChat: true });
 
         if (shouldSaveHistory && (userId || guestId)) {
-          const existing = await ChatSession.findOne({ sessionId }).select('title userId guestId');
+          const existing = await ChatSession.findOne({ sessionId }).select('title userId guestId isLocked');
+          // SECURITY: Never overwrite or append to another user's or locked ChatSession (prevents session hijacking)
+          const caller = { userId, guestId };
+          if (
+            existing &&
+            (!isVoiceSessionOwnedByCaller(existing, caller) ||
+              !(await isVoiceSessionUnlockedForUser(req, existing)))
+          ) {
+            return;
+          }
+
           const $set = { lastModified: now };
           if (!existing || !existing.title || existing.title === 'New Chat') {
             $set.title = transcript.slice(0, 42) || 'Voice Chat';
@@ -431,8 +474,14 @@ router.post('/converse', verifyToken, async (req, res, next) => {
           if (userId) $set.userId = userId;
           else $set.guestId = guestId;
 
+          const ownerGuard = existing
+            ? { _id: existing._id }
+            : userId
+              ? { sessionId, $or: [{ userId }, { userId: null }] }
+              : { sessionId, userId: null, $or: [{ guestId }, { guestId: null }] };
+
           const session = await ChatSession.findOneAndUpdate(
-            { sessionId },
+            ownerGuard,
             {
               $push: {
                 messages: {
@@ -444,7 +493,7 @@ router.post('/converse', verifyToken, async (req, res, next) => {
               },
               $set,
             },
-            { new: true, upsert: true, runValidators: true }
+            { new: true, upsert: !existing, runValidators: true }
           );
           if (userId && session?._id) {
             await User.findByIdAndUpdate(userId, { $addToSet: { chatSessions: session._id } });

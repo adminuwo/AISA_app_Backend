@@ -1,4 +1,5 @@
 import { isDbReady } from '../config/db.js';
+import { isProd } from '../config/env.js';
 
 export function requireDb(_req, res, next) {
   if (!isDbReady()) {
@@ -21,12 +22,17 @@ export function errorHandler(err, _req, res, _next) {
     status = 413;
     message = 'Payload too large';
   }
-  if (status >= 500) console.error(err.stack || err);
+  if (status >= 500) {
+    console.error(err.stack || err);
+    if (isProd) {
+      message = 'Internal server error. Please try again shortly.';
+    }
+  }
   res.status(status).json({
     success: false,
     error: message,
     message,
-    ...(err.details ? { details: err.details } : {}),
+    ...(!isProd && err.details ? { details: err.details } : {}),
   });
 }
 

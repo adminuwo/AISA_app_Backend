@@ -197,7 +197,7 @@ router.post('/signup', async (req, res) => {
     await recordDeviceAndNotify(user, req, { isSignup: true });
     await linkGuestSessionsToUser(user, req);
     void detectAndSaveUserLocation(user, req);
-    const token = signToken(user);
+    const token = signToken(user, { fp: extractDeviceInfo(req).fingerprint });
     void welcomeEmail(name, email).catch(() => {});
 
     res.status(201).json({
@@ -233,7 +233,7 @@ router.post('/login', async (req, res) => {
     }
     if (user.isBlocked) return fail(res, 403, 'Your account has been blocked. Please contact support.');
 
-    const token = signToken(user);
+    const token = signToken(user, { fp: extractDeviceInfo(req).fingerprint });
     user.lastLogin = new Date();
     await recordDeviceAndNotify(user, req); // saves lastLogin too
     await linkGuestSessionsToUser(user, req);
@@ -326,7 +326,7 @@ router.post('/google', async (req, res) => {
       if (picture && (!user.avatar || user.avatar === '/User.jpeg')) user.avatar = picture;
     }
 
-    const token = signToken(user);
+    const token = signToken(user, { fp: extractDeviceInfo(req).fingerprint });
     user.lastLogin = new Date();
     await recordDeviceAndNotify(user, req, { isSignup: isNew });
     await linkGuestSessionsToUser(user, req);
@@ -411,7 +411,7 @@ router.post('/apple', async (req, res) => {
       }
     }
 
-    const token = signToken(user);
+    const token = signToken(user, { fp: extractDeviceInfo(req).fingerprint });
     user.lastLogin = new Date();
     await recordDeviceAndNotify(user, req, { isSignup: isNew });
     await linkGuestSessionsToUser(user, req);
@@ -455,7 +455,10 @@ router.get('/me', verifyToken, async (req, res) => {
 /* ---------- POST /logout ---------- */
 router.post('/logout', verifyToken, async (req, res) => {
   try {
-    const fp = String(req.body?.fingerprint || '').trim() || extractDeviceInfo(req).fingerprint;
+    const fp =
+      String(req.body?.fingerprint || '').trim() ||
+      String(req.authTokenFp || '').trim() ||
+      extractDeviceInfo(req).fingerprint;
     const user = await User.findById(req.user.id);
     if (user && fp) await markDeviceLoggedOut(user, fp);
     res.json({ success: true, message: 'Logged out successfully' });
@@ -619,6 +622,7 @@ router.post('/verify-reset-otp', async (req, res) => {
 
     user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
     user.passwordChangedAt = new Date();
+    user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
     user.knownDevices.forEach((d) => {
       d.isActive = false;
       d.loggedOutAt = user.passwordChangedAt;
@@ -652,6 +656,7 @@ router.post('/reset-password/:token', async (req, res) => {
 
     user.password = await bcrypt.hash(password, await bcrypt.genSalt(10));
     user.passwordChangedAt = new Date();
+    user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
     user.knownDevices.forEach((d) => {
       d.isActive = false;
       d.loggedOutAt = user.passwordChangedAt;
@@ -690,6 +695,7 @@ router.post('/change-password', verifyToken, async (req, res) => {
 
     user.password = await bcrypt.hash(newPassword, await bcrypt.genSalt(10));
     user.passwordChangedAt = new Date();
+    user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
     user.knownDevices.forEach((d) => {
       d.isActive = false;
       d.loggedOutAt = user.passwordChangedAt;

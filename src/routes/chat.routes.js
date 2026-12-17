@@ -6,6 +6,7 @@ import User from '../models/User.js';
 import { env } from '../config/env.js';
 import { optionalVerifyToken, verifyToken } from '../middleware/auth.js';
 import {
+  checkBurstLimit,
   checkChatAndMediaQuota,
   getClientIp,
   recordChatAndMediaUsage,
@@ -41,6 +42,37 @@ const LIST_FIELDS =
   'sessionId title lastModified userId guestId isPinned pinnedAt isLocked isArchived projectName shareId isShared createdAt updatedAt';
 const err = (res, status, error) => res.status(status).json({ error, message: error });
 const PIN_RE = /^\d{4}$/;
+const MAX_STORED_MESSAGE_CHARS = 32_000;
+const PIN_LOCKOUT_WINDOW_MS = 15 * 60 * 1000;
+const PIN_MAX_FAILURES = 5;
+const pinFailureBuckets = new Map();
+
+function checkPinLockedOut(userId) {
+  const key = String(userId || '');
+  const entry = pinFailureBuckets.get(key);
+  if (!entry) return false;
+  if (Date.now() > entry.resetAt) {
+    pinFailureBuckets.delete(key);
+    return false;
+  }
+  return entry.count >= PIN_MAX_FAILURES;
+}
+
+function recordPinFailure(userId) {
+  const key = String(userId || '');
+  const now = Date.now();
+  const prev = pinFailureBuckets.get(key);
+  const count = prev && now <= prev.resetAt ? prev.count + 1 : 1;
+  pinFailureBuckets.set(key, { count, resetAt: now + PIN_LOCKOUT_WINDOW_MS });
+  if (pinFailureBuckets.size > 5000) {
+    const firstKey = pinFailureBuckets.keys().next().value;
+    if (firstKey) pinFailureBuckets.delete(firstKey);
+  }
+}
+
+function clearPinFailure(userId) {
+  pinFailureBuckets.delete(String(userId || ''));
+}
 
 /**
  * Identity of the caller. Logged-in users are identified by JWT. Guests are identified by the
@@ -683,11 +715,21 @@ router.post('/lock-pin/setup', verifyToken, async (req, res, next) => {
 
 router.post('/lock-pin/verify', verifyToken, async (req, res, next) => {
   try {
+    if (
+      checkPinLockedOut(req.user.id) ||
+      !checkBurstLimit(`pin_verify:user:${req.user.id}`, 6, 60_000)
+    ) {
+      return err(res, 429, 'Too many incorrect PIN attempts. Please wait 15 minutes and try again.');
+    }
     const pin = String(req.body?.pin ?? '').trim();
     if (!PIN_RE.test(pin)) return err(res, 400, 'Please enter a valid 4-digit PIN.');
     const u = await User.findById(req.user.id).select('+chatLockPinHash');
     if (!u?.chatLockPinHash) return err(res, 400, 'No chat lock PIN has been created yet.');
-    if (!(await bcrypt.compare(pin, u.chatLockPinHash))) return err(res, 401, 'Incorrect 4-digit PIN. Please try again.');
+    if (!(await bcrypt.compare(pin, u.chatLockPinHash))) {
+      recordPinFailure(req.user.id);
+      return err(res, 401, 'Incorrect 4-digit PIN. Please try again.');
+    }
+    clearPinFailure(req.user.id);
     res.json({ success: true, verified: true });
   } catch (e) {
     next(e);
@@ -877,6 +919,16 @@ router.post('/:sessionId/message', optionalVerifyToken, async (req, res, next) =
     const { sessionId } = req.params;
     const { title, message } = req.body || {};
     if (!message?.role || !message?.content) return err(res, 400, 'Invalid message format');
+    if (!['user', 'assistant', 'model'].includes(String(message.role))) {
+      return err(res, 400, 'Invalid message role');
+    }
+    const safeContent = String(message.content);
+    if (safeContent.length > MAX_STORED_MESSAGE_CHARS) {
+      return err(res, 413, 'Message content exceeds maximum allowed length.');
+    }
+    if (Array.isArray(message.attachments) && message.attachments.length > 6) {
+      return err(res, 400, 'Too many attachments on message.');
+    }
     const { userId, guestId } = identity(req);
     if (!userId && !guestId) return err(res, 401, 'Unauthorized');
 
@@ -994,10 +1046,18 @@ router.patch('/:sessionId/meta', optionalVerifyToken, async (req, res, next) => 
       const u = await User.findById(req.user.id).select('+chatLockPinHash');
       if (!u?.chatLockPinHash) return err(res, 400, 'Please create your 4-digit Chat Lock PIN first.');
       if (isLocked === false) {
+        if (
+          checkPinLockedOut(req.user.id) ||
+          !checkBurstLimit(`pin_verify:user:${req.user.id}`, 6, 60_000)
+        ) {
+          return err(res, 429, 'Too many incorrect PIN attempts. Please wait 15 minutes and try again.');
+        }
         if (!PIN_RE.test(String(pin ?? '').trim())) return err(res, 400, 'Enter your 4-digit PIN to unlock this chat.');
         if (!(await bcrypt.compare(String(pin).trim(), u.chatLockPinHash))) {
+          recordPinFailure(req.user.id);
           return err(res, 401, 'Incorrect 4-digit PIN. Please try again.');
         }
+        clearPinFailure(req.user.id);
       }
     }
 

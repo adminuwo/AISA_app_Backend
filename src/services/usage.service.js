@@ -120,12 +120,12 @@ export function getEffectiveUsage(user) {
   };
 }
 
-/** Per-minute sliding-window burst guard (anti-bot protection). */
-export function checkBurstLimit(key, maxPerMinute) {
+/** Sliding-window burst guard (anti-bot & anti-bruteforce protection). */
+export function checkBurstLimit(key, maxRequests, windowMs = 60_000) {
   const now = Date.now();
-  const cutoff = now - 60_000;
+  const cutoff = now - Math.max(1000, Number(windowMs) || 60_000);
   const arr = (burstBuckets.get(key) || []).filter((ts) => ts > cutoff);
-  if (arr.length >= maxPerMinute) {
+  if (arr.length >= maxRequests) {
     burstBuckets.set(key, arr);
     return false;
   }

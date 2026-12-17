@@ -64,15 +64,46 @@ app.use(
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Fingerprint', 'X-Device-Label', 'Accept'],
   })
 );
-app.use(
-  express.json({
-    limit: '50mb',
-    verify: (req, _res, buf) => {
-      req.rawBody = buf.toString('utf8');
-    },
-  })
-);
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+// Route-scoped body parsers prevent 50 MB JSON memory-exhaustion DoS on small containers
+const webhookJsonParser = express.json({
+  limit: '1mb',
+  verify: (req, _res, buf) => {
+    req.rawBody = buf.toString('utf8');
+  },
+});
+const mediaJsonParser = express.json({ limit: '15mb' });
+const defaultJsonParser = express.json({ limit: '256kb' });
+
+app.use('/api/billing/webhook', webhookJsonParser);
+app.use(['/api/chat', '/api/voice', '/api/user/avatar'], mediaJsonParser);
+app.use(defaultJsonParser);
+app.use(express.urlencoded({ extended: true, limit: '256kb' }));
+
+// Global defense-in-depth NoSQL operator & prototype-pollution key sanitizer
+function stripDangerousKeys(val, depth = 0) {
+  if (!val || typeof val !== 'object' || depth > 12) return;
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) stripDangerousKeys(val[i], depth + 1);
+    return;
+  }
+  for (const key of Object.keys(val)) {
+    if (key.startsWith('$') || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      delete val[key];
+      continue;
+    }
+    stripDangerousKeys(val[key], depth + 1);
+  }
+}
+
+app.use((req, _res, next) => {
+  if (req.body && typeof req.body === 'object' && !req.originalUrl.startsWith('/api/billing/webhook')) {
+    stripDangerousKeys(req.body);
+  }
+  if (req.query && typeof req.query === 'object') {
+    stripDangerousKeys(req.query);
+  }
+  next();
+});
 
 // Log every request, user action, warning (4xx), and error (5xx)
 app.use((req, res, next) => {

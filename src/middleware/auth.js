@@ -34,6 +34,10 @@ async function authenticate(req) {
   if (!user) return { status: 401, message: 'User not found' };
   if (user.isBlocked) return { status: 403, message: 'Your account has been blocked. Contact support.' };
 
+  if (typeof decoded.tv === 'number' && decoded.tv !== Number(user.tokenVersion || 0)) {
+    return { status: 401, message: 'Session has been invalidated. Please log in again.' };
+  }
+
   if (user.passwordChangedAt && decoded.iat) {
     const changedMs = new Date(user.passwordChangedAt).getTime();
     if (decoded.iat * 1000 < changedMs - 1000) {
@@ -41,17 +45,21 @@ async function authenticate(req) {
     }
   }
 
-  const fp = String(req.headers['x-device-fingerprint'] || '').trim();
-  if (fp) {
-    const device = user.knownDevices.find((d) => d.fingerprint === fp);
+  // SECURITY: Prefer the cryptographically signed `decoded.fp` inside the JWT so stripping or spoofing X-Device-Fingerprint cannot bypass logout/device revocation
+  const boundFp = String(decoded.fp || '').trim();
+  const headerFp = String(req.headers['x-device-fingerprint'] || '').trim();
+  const fpToCheck = boundFp || headerFp;
+  if (fpToCheck) {
+    const device = user.knownDevices.find((d) => d.fingerprint === fpToCheck);
     if (device && device.isActive === false) {
       const revokedAt = new Date(device.loggedOutAt || device.lastSeen || 0).getTime();
-      if (!decoded.iat || decoded.iat * 1000 <= revokedAt) {
+      if (!decoded.iat || decoded.iat * 1000 <= revokedAt + 1000) {
         return { status: 401, message: 'Session has been logged out on this device.' };
       }
     }
   }
 
+  req.authTokenFp = boundFp;
   req.authUserDoc = user;
   req.user = {
     ...user.toObject(),

@@ -4,7 +4,7 @@ import { env } from '../config/env.js';
 import User from '../models/User.js';
 import { signToken } from '../utils/jwt.js';
 import { generateOTP, normEmail } from '../utils/helpers.js';
-import { recordDeviceAndNotify } from '../utils/deviceTracking.js';
+import { extractDeviceInfo, recordDeviceAndNotify } from '../utils/deviceTracking.js';
 import { sendVerificationEmail, welcomeEmail } from '../services/email.service.js';
 import { checkBurstLimit, getClientIp } from '../services/usage.service.js';
 
@@ -81,7 +81,7 @@ router.post('/', async (req, res) => {
     user.verificationCodeExpires = undefined;
     user.verificationCodeAttempts = 0;
     await recordDeviceAndNotify(user, req, { isSignup: true });
-    const token = signToken(user);
+    const token = signToken(user, { fp: extractDeviceInfo(req).fingerprint });
     void welcomeEmail(user.name, user.email).catch(() => {});
     res.status(201).json({
       id: user._id,

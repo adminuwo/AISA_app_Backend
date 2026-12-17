@@ -109,6 +109,7 @@ const userSchema = new mongoose.Schema(
     knownDevices: [knownDeviceSchema],
     lastLogin: Date,
     passwordChangedAt: Date,
+    tokenVersion: { type: Number, default: 0 },
     chatLockPinHash: { type: String, select: false },
   },
   { timestamps: true, minimize: false }

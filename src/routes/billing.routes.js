@@ -716,7 +716,58 @@ router.post('/webhook', async (req, res) => {
   }
 });
 
-/* POST /api/billing/verify-apple — Server-side Apple App Store receipt verification (iOS IAP) */
+/* POST /api/billing/verify-apple — Server-side Apple App Store StoreKit 2 JWS + legacy receipt verification (iOS IAP) */
+const APPLE_ROOT_CA_G3_DER_B64 =
+  'MIICQzCCAcmgAwIBAgIILcX8iNLFS5UwCgYIKoZIzj0EAwMwZzEbMBkGA1UEAwwSQXBwbGUgUm9vdCBDQSAtIEczMSYwJAYDVQQLDB1BcHBsZSBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eTETMBEGA1UECgwKQXBwbGUgSW5jLjELMAkGA1UEBhMCVVMwHhcNMTQwNDMwMTgxOTA2WhcNMzkwNDMwMTgxOTA2WjBnMRswGQYDVQQDDBJBcHBsZSBSb290IENBIC0gRzMxJjAkBgNVBAsMHUFwcGxlIENlcnRpZmljYXRpb24gQXV0aG9yaXR5MRMwEQYDVQQKDApBcHBsZSBJbmMuMQswCQYDVQQGEwJVUzB2MBAGByqGSM49AgEGBSuBBAAiA2IABJjpLz1AcqTtkyJygRMc3RCV8cWjTnHcFBbZDuWmBSp3ZHtfTjjTuxxEtX/1H7YyYl3J6YRbTzBPEVoA/VhYDKX1DyxNB0cTddqXl5dvMVztK517IDvYuVTZXpmkOlEKMaNCMEAwHQYDVR0OBBYEFLuw3qFYM4iapIqZ3r6966/ayySrMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMDA2gAMGUCMQCD6cHEFl4aXTQY2e3v9GwOAEZLuN+yRhHFD/3meoyhpmvOwgPUnPWTxnS4at+qIxUCMG1mihDK1A3UT82NQz60imOlM27jbdoXt2QfyFMm+YhidDkLF1vLUagM6BgD56KyKA==';
+const APPLE_ROOT_CA_G3_CERT = new crypto.X509Certificate(Buffer.from(APPLE_ROOT_CA_G3_DER_B64, 'base64'));
+const APPLE_ROOT_CA_G3_FINGERPRINT_256 =
+  '63:34:3A:BF:B8:9A:6A:03:EB:B5:7E:9B:3F:5F:A7:BE:7C:4F:5C:75:6F:30:17:B3:A8:C4:88:C3:65:3E:91:79';
+
+function isJwsToken(str) {
+  return /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(String(str || '').trim());
+}
+
+/**
+ * Cryptographically verifies an Apple StoreKit 2 signed transaction JWS:
+ * validates certificate chain against the official pinned Apple Root CA - G3, checks cert validity dates,
+ * and verifies the ES256 signature using the leaf certificate public key.
+ */
+function verifyAppleStoreKitJws(jws) {
+  const token = String(jws || '').trim();
+  const decodedComplete = jwt.decode(token, { complete: true });
+  const header = decodedComplete?.header;
+  if (!header || header.alg !== 'ES256' || !Array.isArray(header.x5c) || header.x5c.length < 2 || header.x5c.length > 5) {
+    throw new Error('Malformed Apple StoreKit JWS header');
+  }
+
+  const certs = header.x5c.map((b64) => new crypto.X509Certificate(Buffer.from(String(b64), 'base64')));
+  const nowMs = Date.now();
+  for (const cert of certs) {
+    if (nowMs < cert.validFromDate.getTime() || nowMs > cert.validToDate.getTime()) {
+      throw new Error('Expired or not-yet-valid Apple certificate in JWS chain');
+    }
+  }
+
+  for (let i = 0; i < certs.length - 1; i++) {
+    if (!certs[i].verify(certs[i + 1].publicKey) || !certs[i].checkIssued(certs[i + 1])) {
+      throw new Error('Invalid Apple x5c certificate chain signature');
+    }
+  }
+
+  const topCert = certs[certs.length - 1];
+  const topMatchesRoot =
+    topCert.fingerprint256 === APPLE_ROOT_CA_G3_FINGERPRINT_256 &&
+    topCert.verify(APPLE_ROOT_CA_G3_CERT.publicKey);
+  const topSignedByRoot =
+    topCert.verify(APPLE_ROOT_CA_G3_CERT.publicKey) &&
+    topCert.checkIssued(APPLE_ROOT_CA_G3_CERT);
+  if (!topMatchesRoot && !topSignedByRoot) {
+    throw new Error('Apple JWS certificate chain is not anchored to Apple Root CA - G3');
+  }
+
+  return jwt.verify(token, certs[0].publicKey, { algorithms: ['ES256'] });
+}
+
 async function callAppleVerifyEndpoint(url, receiptData) {
   const body = {
     'receipt-data': receiptData,
@@ -732,15 +783,18 @@ async function callAppleVerifyEndpoint(url, receiptData) {
 
 router.post('/verify-apple', verifyToken, async (req, res) => {
   try {
-    const receiptData = String(req.body?.receiptData || req.body?.receipt || '').trim();
+    const rawReceiptData = String(req.body?.receiptData || req.body?.receipt || '').trim();
+    const rawJws = String(req.body?.jwsRepresentation || req.body?.jws || '').trim();
+    const jwsToken = isJwsToken(rawJws) ? rawJws : isJwsToken(rawReceiptData) ? rawReceiptData : '';
+    const receiptData = isJwsToken(rawReceiptData) ? '' : rawReceiptData;
     const productId = String(req.body?.productId || '').trim();
     const requestedTxId = String(req.body?.transactionId || '').trim();
 
-    if (!receiptData || !productId) {
+    if ((!receiptData && !jwsToken) || !productId) {
       return res.status(400).json({
         code: 'MISSING_APPLE_RECEIPT',
-        error: 'receiptData and productId are required.',
-        message: 'receiptData and productId are required.',
+        error: 'receiptData or jwsRepresentation, and productId are required.',
+        message: 'receiptData or jwsRepresentation, and productId are required.',
       });
     }
 
@@ -753,74 +807,128 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
       });
     }
 
-    // Apple's documented rule: verify against production first; retry sandbox ONLY on status 21007
-    let appleResp = await callAppleVerifyEndpoint(
-      'https://buy.itunes.apple.com/verifyReceipt',
-      receiptData
-    );
-    if (appleResp?.status === 21007) {
-      appleResp = await callAppleVerifyEndpoint(
-        'https://sandbox.itunes.apple.com/verifyReceipt',
+    let txId = '';
+    let origTxId = '';
+    let appleExpiresMs = 0;
+    let verifiedEnvironment = 'Production';
+
+    if (jwsToken) {
+      let txPayload;
+      try {
+        txPayload = verifyAppleStoreKitJws(jwsToken);
+      } catch (jwsErr) {
+        console.warn('[billing.verify-apple] JWS verification failed:', jwsErr?.message || jwsErr);
+        return res.status(401).json({
+          code: 'APPLE_RECEIPT_INVALID',
+          error: 'Apple StoreKit transaction signature verification failed.',
+          message: 'Apple StoreKit transaction signature verification failed.',
+        });
+      }
+
+      const txBundleId = String(txPayload?.bundleId || '').trim();
+      if (!txBundleId || txBundleId !== env.APPLE_BUNDLE_ID) {
+        return res.status(403).json({
+          code: 'APPLE_BUNDLE_MISMATCH',
+          error: 'Apple transaction does not belong to AISA™.',
+          message: 'Apple transaction does not belong to AISA™.',
+        });
+      }
+
+      if (String(txPayload?.productId || '').trim() !== productId) {
+        return res.status(400).json({
+          code: 'APPLE_PRODUCT_NOT_IN_RECEIPT',
+          error: 'Purchased product does not match verified Apple transaction.',
+          message: 'Purchased product does not match verified Apple transaction.',
+        });
+      }
+
+      if (txPayload?.revocationDate || txPayload?.revocationReason !== undefined) {
+        return res.status(400).json({
+          code: 'APPLE_TRANSACTION_REVOKED',
+          error: 'This Apple purchase was refunded or revoked.',
+          message: 'This Apple purchase was refunded or revoked.',
+        });
+      }
+
+      txId = String(txPayload?.transactionId || requestedTxId || '').trim();
+      origTxId = String(txPayload?.originalTransactionId || txId).trim();
+      appleExpiresMs = Number(txPayload?.expiresDate || 0);
+      verifiedEnvironment = String(txPayload?.environment || 'Production');
+      if (!txId) {
+        return res.status(400).json({ error: 'Missing transactionId in verified Apple StoreKit JWS' });
+      }
+    } else {
+      // Legacy PKCS7 receipt path: Apple's documented rule — verify production first; retry sandbox ONLY on 21007
+      let appleResp = await callAppleVerifyEndpoint(
+        'https://buy.itunes.apple.com/verifyReceipt',
         receiptData
       );
-    }
+      if (appleResp?.status === 21007) {
+        appleResp = await callAppleVerifyEndpoint(
+          'https://sandbox.itunes.apple.com/verifyReceipt',
+          receiptData
+        );
+      }
 
-    if (!appleResp || appleResp.status !== 0) {
-      return res.status(401).json({
-        code: 'APPLE_RECEIPT_INVALID',
-        appleStatus: appleResp?.status ?? -1,
-        error: 'Apple receipt verification failed.',
-        message: 'Apple receipt verification failed.',
+      if (!appleResp || appleResp.status !== 0) {
+        return res.status(401).json({
+          code: 'APPLE_RECEIPT_INVALID',
+          appleStatus: appleResp?.status ?? -1,
+          error: 'Apple receipt verification failed.',
+          message: 'Apple receipt verification failed.',
+        });
+      }
+
+      const receiptBundleId = String(appleResp?.receipt?.bundle_id || '').trim();
+      if (!receiptBundleId || receiptBundleId !== env.APPLE_BUNDLE_ID) {
+        return res.status(403).json({
+          code: 'APPLE_BUNDLE_MISMATCH',
+          error: 'Apple receipt does not belong to AISA™.',
+          message: 'Apple receipt does not belong to AISA™.',
+        });
+      }
+
+      const candidates = [
+        ...(Array.isArray(appleResp.latest_receipt_info) ? appleResp.latest_receipt_info : []),
+        ...(Array.isArray(appleResp.receipt?.in_app) ? appleResp.receipt.in_app : []),
+      ].filter((tx) => tx && tx.product_id === productId);
+
+      if (!candidates.length) {
+        return res.status(400).json({
+          code: 'APPLE_PRODUCT_NOT_IN_RECEIPT',
+          error: 'Purchased product not found in verified Apple receipt.',
+          message: 'Purchased product not found in verified Apple receipt.',
+        });
+      }
+
+      candidates.sort((a, b) => {
+        const aTime = Number(a.expires_date_ms || a.purchase_date_ms || 0);
+        const bTime = Number(b.expires_date_ms || b.purchase_date_ms || 0);
+        return bTime - aTime;
       });
+
+      const matchedTx =
+        (requestedTxId && candidates.find((c) => String(c.transaction_id) === requestedTxId)) ||
+        candidates[0];
+
+      txId = String(matchedTx.transaction_id || requestedTxId || '').trim();
+      origTxId = String(matchedTx.original_transaction_id || txId).trim();
+      if (!txId) {
+        return res.status(400).json({ error: 'Missing transaction_id in verified Apple receipt' });
+      }
+
+      if (matchedTx.cancellation_date_ms || matchedTx.revocation_date_ms) {
+        return res.status(400).json({
+          code: 'APPLE_TRANSACTION_REVOKED',
+          error: 'This Apple purchase was refunded or revoked.',
+          message: 'This Apple purchase was refunded or revoked.',
+        });
+      }
+
+      appleExpiresMs = Number(matchedTx.expires_date_ms || 0);
+      verifiedEnvironment = String(appleResp.environment || 'Production');
     }
 
-    const receiptBundleId = String(appleResp?.receipt?.bundle_id || '').trim();
-    if (!receiptBundleId || receiptBundleId !== env.APPLE_BUNDLE_ID) {
-      return res.status(403).json({
-        code: 'APPLE_BUNDLE_MISMATCH',
-        error: 'Apple receipt does not belong to AISA™.',
-        message: 'Apple receipt does not belong to AISA™.',
-      });
-    }
-
-    const candidates = [
-      ...(Array.isArray(appleResp.latest_receipt_info) ? appleResp.latest_receipt_info : []),
-      ...(Array.isArray(appleResp.receipt?.in_app) ? appleResp.receipt.in_app : []),
-    ].filter((tx) => tx && tx.product_id === productId);
-
-    if (!candidates.length) {
-      return res.status(400).json({
-        code: 'APPLE_PRODUCT_NOT_IN_RECEIPT',
-        error: 'Purchased product not found in verified Apple receipt.',
-        message: 'Purchased product not found in verified Apple receipt.',
-      });
-    }
-
-    candidates.sort((a, b) => {
-      const aTime = Number(a.expires_date_ms || a.purchase_date_ms || 0);
-      const bTime = Number(b.expires_date_ms || b.purchase_date_ms || 0);
-      return bTime - aTime;
-    });
-
-    const matchedTx =
-      (requestedTxId && candidates.find((c) => String(c.transaction_id) === requestedTxId)) ||
-      candidates[0];
-
-    const txId = String(matchedTx.transaction_id || requestedTxId || '').trim();
-    const origTxId = String(matchedTx.original_transaction_id || txId).trim();
-    if (!txId) {
-      return res.status(400).json({ error: 'Missing transaction_id in verified Apple receipt' });
-    }
-
-    if (matchedTx.cancellation_date_ms || matchedTx.revocation_date_ms) {
-      return res.status(400).json({
-        code: 'APPLE_TRANSACTION_REVOKED',
-        error: 'This Apple purchase was refunded or revoked.',
-        message: 'This Apple purchase was refunded or revoked.',
-      });
-    }
-
-    const appleExpiresMs = Number(matchedTx.expires_date_ms || 0);
     if (skuCfg.itemType === 'plan' && appleExpiresMs > 0 && appleExpiresMs <= Date.now()) {
       return res.status(400).json({
         code: 'APPLE_SUBSCRIPTION_EXPIRED',
@@ -854,7 +962,7 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
         currency: 'INR',
         razorpayOrderId: appleOrderKey,
         razorpayPaymentId: txId,
-        razorpaySignature: 'apple_receipt_verified',
+        razorpaySignature: jwsToken ? 'apple_jws_verified' : 'apple_receipt_verified',
         status: 'paid',
         paidAt: now,
         expiresAt: newExpiresAt,
@@ -862,7 +970,7 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
           itemName: skuCfg.name,
           productId,
           originalTransactionId: origTxId,
-          environment: appleResp.environment || 'Production',
+          environment: verifiedEnvironment,
         },
       });
     } catch (insertErr) {

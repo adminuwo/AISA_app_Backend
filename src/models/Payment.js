@@ -25,7 +25,7 @@ const paymentSchema = new mongoose.Schema(
     amountPaise: { type: Number, required: true },
     currency: { type: String, default: 'INR' },
     razorpayOrderId: { type: String, required: true, unique: true, index: true },
-    razorpayPaymentId: { type: String, default: undefined, index: { unique: true, sparse: true } },
+    razorpayPaymentId: { type: String, default: undefined },
     razorpaySignature: { type: String, default: '' },
     razorpayRefundId: { type: String, default: '' },
     refundedAmountPaise: { type: Number, default: 0 },
@@ -37,5 +37,15 @@ const paymentSchema = new mongoose.Schema(
   },
   { timestamps: true, collection: 'billing_payments' }
 );
+
+paymentSchema.index(
+  { razorpayPaymentId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { razorpayPaymentId: { $type: 'string', $gt: '' } },
+  }
+);
+paymentSchema.index({ userId: 1, createdAt: -1 });
+paymentSchema.index({ status: 1, razorpayOrderId: 1 });
 
 export default mongoose.models.Payment || mongoose.model('Payment', paymentSchema);

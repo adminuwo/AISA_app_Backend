@@ -66,6 +66,9 @@ export const env = {
   WEATHERAPI_KEY: clean(process.env.WEATHERAPI_KEY) || '',
   OPEN_METEO_API_KEY: clean(process.env.OPEN_METEO_API_KEY) || '',
   COINGECKO_API_KEY: clean(process.env.COINGECKO_API_KEY) || '',
+  MONGO_MAX_POOL_SIZE: Math.max(5, Math.min(100, Number.parseInt(process.env.MONGO_MAX_POOL_SIZE || '25', 10) || 25)),
+  UPSTASH_REDIS_REST_URL: (clean(process.env.UPSTASH_REDIS_REST_URL) || '').replace(/\/+$/, ''),
+  UPSTASH_REDIS_REST_TOKEN: clean(process.env.UPSTASH_REDIS_REST_TOKEN) || '',
 };
 
 export const isProd = env.NODE_ENV === 'production';

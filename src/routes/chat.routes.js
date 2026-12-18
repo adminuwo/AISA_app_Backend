@@ -11,6 +11,7 @@ import {
   getClientIp,
   recordChatAndMediaUsage,
 } from '../services/usage.service.js';
+import { acquireAiSlot, releaseAiSlot } from '../services/distributedStore.service.js';
 import { fetchRealtimeContext, isLikelyRealtimeFollowUp } from '../services/realtime.service.js';
 import {
   buildChatMediaBlobPath,
@@ -417,6 +418,7 @@ async function signSessionMediaUrls(sessionDoc) {
 router.post('/', optionalVerifyToken, async (req, res, next) => {
   let activeSessionId = '';
   let markedPending = false;
+  let aiSlotKey = '';
   try {
     const b = req.body || {};
     const content = String(b.content ?? b.message ?? '').trim();
@@ -424,6 +426,12 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
     if (content.length > MAX_STORED_MESSAGE_CHARS) {
       return err(res, 413, 'Message content exceeds maximum allowed length.');
     }
+
+    const slotActor = req.user?.id ? `user:${req.user.id}` : `ip:${getClientIp(req)}`;
+    if (!acquireAiSlot(slotActor, 3)) {
+      return err(res, 429, 'Too many simultaneous AI requests in progress. Please wait a moment.');
+    }
+    aiSlotKey = slotActor;
 
     activeSessionId = String(b.sessionId || '').trim();
     const displayContent = String(b.displayContent ?? b.content ?? b.message ?? '').trim() || content;
@@ -725,6 +733,8 @@ router.post('/', optionalVerifyToken, async (req, res, next) => {
       return res.status(e.statusCode).json({ error: e.message, message: e.message, ...(e.details ? { details: e.details } : {}) });
     }
     next(e);
+  } finally {
+    if (aiSlotKey) releaseAiSlot(aiSlotKey);
   }
 });
 

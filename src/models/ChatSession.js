@@ -54,7 +54,7 @@ const chatSessionSchema = new mongoose.Schema(
     isLocked: { type: Boolean, default: false },
     isArchived: { type: Boolean, default: false },
     projectName: { type: String, default: '' },
-    shareId: { type: String, unique: true, sparse: true, index: true },
+    shareId: { type: String, default: undefined },
     isShared: { type: Boolean, default: false },
     sharedAt: Date,
     forkedFromShareId: { type: String, index: true },
@@ -70,6 +70,16 @@ const chatSessionSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+// Scalability compound indexes (eliminate COLLSCAN & in-memory sorts at scale)
+chatSessionSchema.index(
+  { shareId: 1 },
+  { unique: true, partialFilterExpression: { shareId: { $type: 'string', $gt: '' } } }
+);
+chatSessionSchema.index({ userId: 1, lastModified: -1 });
+chatSessionSchema.index({ guestId: 1, userId: 1, lastModified: -1 });
+chatSessionSchema.index({ userId: 1, isLocked: 1, isArchived: 1, lastModified: -1 });
+chatSessionSchema.index({ userId: 1, forkedFromShareId: 1 });
 
 export default mongoose.models.ChatSession || mongoose.model('ChatSession', chatSessionSchema);
 

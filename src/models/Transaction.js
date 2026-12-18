@@ -13,5 +13,8 @@ const transactionSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+transactionSchema.index({ buyerId: 1, status: 1, createdAt: -1 });
+transactionSchema.index({ agentId: 1, buyerId: 1 });
+
 export default mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
 

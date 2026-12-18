@@ -2,6 +2,11 @@ import express from 'express';
 import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import { env, isProd } from './config/env.js';
+import { isDbReady, isMarketplaceDbReady } from './config/db.js';
+import {
+  createDistributedRateLimitStore,
+  isDistributedRedisEnabled,
+} from './services/distributedStore.service.js';
 import { requireDb, notFound, errorHandler } from './middleware/error.js';
 import authRoutes from './routes/auth.routes.js';
 import emailVerificationRoutes from './routes/emailVerification.routes.js';
@@ -120,7 +125,22 @@ app.use((req, res, next) => {
 });
 
 app.get('/', (_req, res) => res.send('AI Mall standalone backend is running'));
-app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'aimall-backend' }));
+app.get('/api/health', (_req, res) =>
+  res.json({
+    status: 'ok',
+    service: 'aimall-backend',
+    dbReady: isDbReady(),
+    marketplaceDbReady: isMarketplaceDbReady(),
+    rateLimitStore: isDistributedRedisEnabled() ? 'upstash-redis' : 'memory',
+    uptimeSec: Math.floor(process.uptime()),
+  })
+);
+app.get('/api/ready', (_req, res) => {
+  if (!isDbReady()) {
+    return res.status(503).json({ status: 'not_ready', dbReady: false });
+  }
+  return res.json({ status: 'ready', dbReady: true, marketplaceDbReady: isMarketplaceDbReady() });
+});
 
 app.use(
   '/api',
@@ -129,6 +149,7 @@ app.use(
     limit: 300,
     standardHeaders: true,
     legacyHeaders: false,
+    store: createDistributedRateLimitStore(60 * 1000, 'aisa:api:'),
     message: { error: 'Too Many Requests', message: 'Too many requests, please slow down.' },
   })
 );

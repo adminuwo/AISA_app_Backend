@@ -14,6 +14,9 @@ const personalTaskSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+personalTaskSchema.index({ user: 1, datetime: 1 });
+personalTaskSchema.index({ user: 1, status: 1, datetime: 1 });
+
 // The mobile app reads `id`, `completed` and `priority`.
 personalTaskSchema.set('toJSON', {
   transform(_doc, ret) {

@@ -313,33 +313,54 @@ export async function recordChatAndMediaUsage(req, { fileCount = 0 } = {}) {
     return;
   }
 
-  const user = await User.findById(req.user.id).select('usage');
-  if (!user) return;
   const today = getIstDayKey();
   const month = getIstMonthKey();
 
-  const u = user.usage || {};
-  const nextDaily = (u.dailyResetKey === today ? Number(u.dailyChatCount) || 0 : 0) + 1;
-  const nextMonthlyUploads =
-    (u.monthlyResetKey === month ? Number(u.monthlyUploadCount) || 0 : 0) + safeFiles;
-  const nextMonthlyVoice =
-    u.monthlyResetKey === month ? Number(u.monthlyVoiceSecondsUsed) || 0 : 0;
-
+  // Single atomic MongoDB pipeline update (race-free under concurrent requests & multi-replica scaling)
   await User.updateOne(
-    { _id: user._id },
-    {
-      $set: {
-        'usage.dailyChatCount': nextDaily,
-        'usage.dailyResetKey': today,
-        'usage.monthlyUploadCount': nextMonthlyUploads,
-        'usage.monthlyVoiceSecondsUsed': nextMonthlyVoice,
-        'usage.monthlyResetKey': month,
+    { _id: req.user.id },
+    [
+      {
+        $set: {
+          'usage.dailyChatCount': {
+            $add: [
+              {
+                $cond: [
+                  { $eq: ['$usage.dailyResetKey', today] },
+                  { $ifNull: ['$usage.dailyChatCount', 0] },
+                  0,
+                ],
+              },
+              1,
+            ],
+          },
+          'usage.dailyResetKey': today,
+          'usage.monthlyUploadCount': {
+            $add: [
+              {
+                $cond: [
+                  { $eq: ['$usage.monthlyResetKey', month] },
+                  { $ifNull: ['$usage.monthlyUploadCount', 0] },
+                  0,
+                ],
+              },
+              safeFiles,
+            ],
+          },
+          'usage.monthlyVoiceSecondsUsed': {
+            $cond: [
+              { $eq: ['$usage.monthlyResetKey', month] },
+              { $ifNull: ['$usage.monthlyVoiceSecondsUsed', 0] },
+              0,
+            ],
+          },
+          'usage.monthlyResetKey': month,
+          'usage.chatCount': { $add: [{ $ifNull: ['$usage.chatCount', 0] }, 1] },
+          'usage.mediaUploadCount': { $add: [{ $ifNull: ['$usage.mediaUploadCount', 0] }, safeFiles] },
+        },
       },
-      $inc: {
-        'usage.chatCount': 1,
-        ...(safeFiles > 0 ? { 'usage.mediaUploadCount': safeFiles } : {}),
-      },
-    }
+    ],
+    { updatePipeline: true }
   );
 }
 

@@ -52,7 +52,7 @@ function isOriginAllowed(origin) {
   if (!origin) return true; // Native iOS/Android apps and server-to-server webhooks omit Origin
   const normalized = String(origin).trim().replace(/\/+$/, '');
   if (ALLOWED_ORIGINS.has(normalized)) return true;
-  if (!isProd && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
     return true;
   }
   return false;

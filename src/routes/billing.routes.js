@@ -21,6 +21,7 @@ import PaymentWebhookEvent from '../models/PaymentWebhookEvent.js';
 import { verifyToken, optionalVerifyToken } from '../middleware/auth.js';
 import { getEffectiveUsage, getIstMonthKey } from '../services/usage.service.js';
 import { sendPaymentReceiptEmail } from '../services/email.service.js';
+import { sendPaymentToUnifiedDashboard } from '../services/unifiedSyncService.js';
 import { escapeHtml } from '../utils/helpers.js';
 
 const router = Router();
@@ -226,6 +227,32 @@ export async function fulfillPaidOrder({ orderId, paymentId, signature = '' }) {
     expiresAt: newExpiresAt,
   }).catch(() => {});
 
+  void sendPaymentToUnifiedDashboard({
+    transactionId: paymentId || orderId,
+    orderId,
+    amount: Number(((payment.amountPaise || 0) / 100).toFixed(2)),
+    taxAmount: payment.gstPaise ? Number((payment.gstPaise / 100).toFixed(2)) : 0,
+    netAmount: payment.baseAmountPaise ? Number((payment.baseAmountPaise / 100).toFixed(2)) : undefined,
+    currency: payment.currency || 'INR',
+    status: 'completed',
+    platform:
+      payment.notes?.platform === 'android' || payment.notes?.platform === 'ios'
+        ? payment.notes.platform
+        : 'web',
+    provider: 'razorpay',
+    userId: user._id,
+    email: user.email,
+    name: user.name,
+    planId: payment.planId,
+    planName: itemName,
+    billingCycle: payment.billingCycle || 'monthly',
+    transactionDate: now,
+    metadata: {
+      itemType: payment.itemType,
+      invoiceNumber: payment.invoiceNumber || '',
+    },
+  }).catch(() => {});
+
   return { alreadyPaid: false, payment, user: freshUser };
 }
 
@@ -309,6 +336,28 @@ export async function revokeRefundedPayment({
       );
     }
   }
+
+  void sendPaymentToUnifiedDashboard({
+    transactionId: refundId || payment.razorpayPaymentId || payment.razorpayOrderId,
+    orderId: payment.razorpayOrderId,
+    transactionType: 'refund',
+    amount: Number(((payment.amountPaise || 0) / 100).toFixed(2)),
+    refundAmount: Number(((payment.refundedAmountPaise || payment.amountPaise || 0) / 100).toFixed(2)),
+    currency: payment.currency || 'INR',
+    status: 'refunded',
+    platform:
+      payment.notes?.platform === 'android' || payment.notes?.platform === 'ios'
+        ? payment.notes.platform
+        : 'web',
+    provider: payment.provider || 'razorpay',
+    userId: payment.userId,
+    email: user?.email || null,
+    name: user?.name || null,
+    planId: payment.planId,
+    planName: payment.notes?.itemName || payment.planId,
+    billingCycle: payment.billingCycle || 'monthly',
+    transactionDate: now,
+  }).catch(() => {});
 
   return { alreadyHandled: false, payment };
 }
@@ -436,6 +485,10 @@ router.post('/create-order', verifyToken, async (req, res) => {
       }
     );
 
+    const rawPlatform = String(req.body?.platform || 'web').trim().toLowerCase();
+    const orderPlatform =
+      rawPlatform === 'android' || rawPlatform === 'ios' ? rawPlatform : 'web';
+
     await Payment.create({
       userId: req.user.id,
       planId: item.planId,
@@ -449,7 +502,13 @@ router.post('/create-order', verifyToken, async (req, res) => {
       currency: order.currency || 'INR',
       razorpayOrderId: order.id,
       status: 'created',
-      notes: { receipt, itemName: item.name, baseInr: item.baseInr, gstInr: item.gstInr },
+      notes: {
+        receipt,
+        itemName: item.name,
+        baseInr: item.baseInr,
+        gstInr: item.gstInr,
+        platform: orderPlatform,
+      },
     });
 
     const apiBase = getPublicApiBaseUrl(req);
@@ -1025,6 +1084,32 @@ router.post('/verify-apple', verifyToken, async (req, res) => {
       billingCycle: skuCfg.billingCycle,
       paymentId: txId,
       expiresAt: newExpiresAt,
+    }).catch(() => {});
+
+    void sendPaymentToUnifiedDashboard({
+      transactionId: txId,
+      orderId: appleOrderKey,
+      amount: pricing.totalInr,
+      taxAmount: pricing.gstInr || 0,
+      netAmount: pricing.baseInr,
+      currency: 'INR',
+      status: 'completed',
+      platform: 'ios',
+      provider: 'app_store',
+      userId: user._id,
+      email: user.email,
+      name: user.name,
+      planId: skuCfg.planId,
+      planName: skuCfg.name,
+      billingCycle: skuCfg.billingCycle || 'monthly',
+      transactionDate: now,
+      isTest: String(verifiedEnvironment || '').toLowerCase() === 'sandbox',
+      metadata: {
+        itemType: skuCfg.itemType,
+        productId,
+        originalTransactionId: origTxId,
+        environment: verifiedEnvironment,
+      },
     }).catch(() => {});
 
     return res.json({

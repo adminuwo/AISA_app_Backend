@@ -66,7 +66,20 @@ app.use(
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Device-Fingerprint', 'X-Device-Label', 'Accept'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Device-Fingerprint',
+      'X-Device-Label',
+      'X-Request-ID',
+      'x-uwo-affiliate-code',
+      'x-uwo-visitor-id',
+      'x-uvo-visitor-id',
+      'x-visitor-id',
+      'x-guest-token',
+      'x-guest-id',
+      'Accept',
+    ],
   })
 );
 // Route-scoped body parsers prevent 50 MB JSON memory-exhaustion DoS on small containers

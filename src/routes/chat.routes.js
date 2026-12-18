@@ -820,16 +820,6 @@ router.get('/shared/:shareId', optionalVerifyToken, async (req, res, next) => {
       (String(req.headers.accept || '').includes('application/json') && !String(req.headers.accept).includes('text/html'));
 
     if (wantsJson) {
-      if (!req.user) {
-        return res.status(401).json({
-          requiresAuth: true,
-          shareId,
-          title: session.title || 'AISA™ Chat',
-          messageCount: session.messages?.length || 0,
-          error: 'Please create an AISA™ account or sign in to view and continue this shared chat.',
-          message: 'Please create an AISA™ account or sign in to view and continue this shared chat.',
-        });
-      }
       const signedSession = await signSessionMediaUrls(session);
       return res.json({
         sessionId: signedSession.sessionId,

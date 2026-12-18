@@ -25,7 +25,8 @@ export async function sendPaymentToUnifiedDashboard(paymentData) {
   }
 
   const txId = String(paymentData.transactionId || paymentData.paymentId).trim();
-  const endpoint = `${baseUrl}/api/revenue/ingest`;
+  const normalizedBase = baseUrl.replace(/\/api$/i, '');
+  const endpoint = `${normalizedBase}/api/revenue/ingest`;
 
   const payload = {
     product_code: 'aisa',

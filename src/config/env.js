@@ -69,6 +69,14 @@ export const env = {
   MONGO_MAX_POOL_SIZE: Math.max(5, Math.min(100, Number.parseInt(process.env.MONGO_MAX_POOL_SIZE || '25', 10) || 25)),
   UPSTASH_REDIS_REST_URL: (clean(process.env.UPSTASH_REDIS_REST_URL) || '').replace(/\/+$/, ''),
   UPSTASH_REDIS_REST_TOKEN: clean(process.env.UPSTASH_REDIS_REST_TOKEN) || '',
+  UNIFIED_DASHBOARD_URL: (
+    clean(process.env.UNIFIED_DASHBOARD_URL) ||
+    clean(process.env.UNIFIED_BACKEND_URL) ||
+    ''
+  )
+    .replace(/^htttps:\/\//i, 'https://')
+    .replace(/\/+$/, ''),
+  UNIFIED_APP_KEY: clean(process.env.UNIFIED_APP_KEY) || '',
 };
 
 export const isProd = env.NODE_ENV === 'production';
